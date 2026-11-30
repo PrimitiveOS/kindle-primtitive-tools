@@ -235,7 +235,11 @@ impl Canvas {
                 gray: style.ink,
             },
             style.overflow,
-            super::FontStyle { emphasis, family },
+            super::FontStyle {
+                emphasis,
+                family,
+                italic: style.italic,
+            },
         );
         self.renderer.ctx.pop_layer();
     }
@@ -246,8 +250,13 @@ impl Canvas {
 
     /// Measure text at the same size and weight used by `text`.
     pub fn measure_with_weight(&mut self, content: &str, size: i32, bold: bool) -> i32 {
+        self.measure_with_style(content, size, bold, false)
+    }
+
+    /// Measure text using the same weight and italic face as `text`.
+    pub fn measure_with_style(&mut self, content: &str, size: i32, bold: bool, italic: bool) -> i32 {
         self.renderer
-            .text_width(content, self.px(size).max(1) as f32, bold)
+            .text_width_with_style(content, self.px(size).max(1) as f32, bold, italic, None)
             .ceil() as i32
     }
 
@@ -280,12 +289,16 @@ impl Canvas {
         if rect.w <= 0 || content.is_empty() || style.lines == 0 {
             return Vec::new();
         }
-        let layout = self.renderer.layout_with_wrap(
+        let layout = self.renderer.layout_with_style(
             content,
             self.px(style.size).max(1) as f32,
             style.bold,
             rect.w as f32,
             style.overflow,
+            super::FontStyle {
+                italic: style.italic,
+                ..super::FontStyle::default()
+            },
         );
         let mut starts = layout
             .lines()
@@ -537,6 +550,7 @@ fn blit_picture(frame: &mut [u8], bounds: Rect, picture: &Picture, covered_by: &
 pub struct TextStyle {
     size: i32,
     bold: bool,
+    italic: bool,
     align: Align,
     lines: usize,
     ink: u8,
@@ -548,6 +562,7 @@ impl TextStyle {
         Self {
             size,
             bold: false,
+            italic: false,
             align: Align::Left,
             lines: 1,
             ink: BLACK,
@@ -557,6 +572,12 @@ impl TextStyle {
 
     pub const fn bold(mut self) -> Self {
         self.bold = true;
+        self
+    }
+
+    /// Select the matching italic face when one is available.
+    pub const fn italic(mut self) -> Self {
+        self.italic = true;
         self
     }
 

@@ -91,6 +91,7 @@ struct Text<'a> {
 struct FontStyle<'a> {
     emphasis: Option<std::ops::Range<usize>>,
     family: Option<&'a str>,
+    italic: bool,
 }
 
 pub struct Renderer {
@@ -426,7 +427,11 @@ impl Renderer {
             });
             let layout = self.layout_with_style(
                 &content, t.size, t.bold, t.w, overflow,
-                FontStyle { emphasis: visible_emphasis, family: style.family },
+                FontStyle {
+                    emphasis: visible_emphasis,
+                    family: style.family,
+                    italic: style.italic,
+                },
             );
             let count = layout.lines().count();
             if count <= t.lines || content.chars().count() <= 1 {
@@ -464,6 +469,11 @@ impl Renderer {
         let mut builder = self.layout_cx.ranged_builder(&mut self.fonts, text, 1.0, true);
         builder.push_default(StyleProperty::FontSize(size));
         builder.push_default(StyleProperty::FontWeight(if bold { FontWeight::BOLD } else { FontWeight::NORMAL }));
+        builder.push_default(StyleProperty::FontStyle(if style.italic {
+            parley::FontStyle::Italic
+        } else {
+            parley::FontStyle::Normal
+        }));
         builder.push_default(StyleProperty::LineHeight(parley::LineHeight::FontSizeRelative(1.25)));
         builder.push_default(StyleProperty::OverflowWrap(overflow));
         if let Some(family) = style.family {
@@ -522,13 +532,28 @@ impl Renderer {
         bold: bool,
         family: Option<&str>,
     ) -> f32 {
+        self.text_width_with_style(text, size, bold, false, family)
+    }
+
+    fn text_width_with_style(
+        &mut self,
+        text: &str,
+        size: f32,
+        bold: bool,
+        italic: bool,
+        family: Option<&str>,
+    ) -> f32 {
         let layout = self.layout_with_style(
             text,
             size,
             bold,
             f32::MAX,
             parley::OverflowWrap::Normal,
-            FontStyle { family, ..FontStyle::default() },
+            FontStyle {
+                family,
+                italic,
+                ..FontStyle::default()
+            },
         );
         let width = layout.lines().next().map_or(0.0, |line| line.metrics().advance);
         width
