@@ -93,10 +93,28 @@ pub enum MultiTouch {
         start_x: f32,
         start_y: f32,
     },
+    /// Fingers moved toward one another; preserves the axis and per-finger travel.
+    DirectionalPinch {
+        direction: MultiTouchDirection,
+        distance: f32,
+    },
+    /// Fingers moved away from one another; preserves the axis and per-finger travel.
+    DirectionalSpread {
+        direction: MultiTouchDirection,
+        distance: f32,
+    },
+    /// Retained for older input producers that do not report pinch direction.
     Spread,
     Pinch,
     RotateClockwise,
     RotateCounterclockwise,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiTouchDirection {
+    Horizontal,
+    Vertical,
+    Diagonal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 use crate::Ev;
 
 pub use primitive_input::{
-    find, gesture, grab_touch, set_gesture_intervals, turn_point,
+    find, gesture, grab_touch, pan, project_multitouch, set_gesture_intervals, turn_point, viewport,
     viewport::{
         viewport_button_loop, viewport_touch_loop, NativeInput, NativeTouch, ResolvedInput,
         TouchPhase, ViewportEvent, ViewportGeneration,

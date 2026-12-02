@@ -9,7 +9,8 @@ use kl_core::viewport::LogicalTurn;
 
 use crate::pan::TouchPan;
 use crate::{
-    gesture, page_button_for, read_buttons_with_clock, read_touches, Input, NATIVE_H, NATIVE_W,
+    gesture, page_button_for, project_multitouch, read_buttons_with_clock, read_touch_stream,
+    read_touches, Input, MultiTouch, NATIVE_H, NATIVE_W,
 };
 
 /// Advance when the visible viewport or its owner changes. Share this instance
@@ -88,6 +89,19 @@ pub struct ViewportPan {
     pub native: TouchPan,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportMultiTouch {
+    pub generation: u64,
+    pub native: MultiTouch,
+}
+
+impl ViewportMultiTouch {
+    pub fn resolve(self, generation: &ViewportGeneration, turn: LogicalTurn) -> Option<MultiTouch> {
+        (self.generation == generation.current())
+            .then(|| project_multitouch(self.native, |point| screen_point(turn, point)))
+    }
+}
+
 impl ViewportPan {
     pub fn resolve(self, generation: &ViewportGeneration, turn: LogicalTurn) -> Option<TouchPan> {
         (self.generation == generation.current())
@@ -99,6 +113,8 @@ impl ViewportPan {
 pub enum ViewportContact {
     Gesture(ViewportEvent),
     Pan(ViewportPan),
+    MultiTouch(ViewportMultiTouch),
+    Cancel(u64),
 }
 
 impl ViewportEvent {
@@ -181,6 +197,40 @@ pub fn viewport_contact_loop(
                 NativeContact::Pan(native) => {
                     ViewportContact::Pan(ViewportPan { generation, native })
                 }
+                NativeContact::MultiTouch(native) => {
+                    ViewportContact::MultiTouch(ViewportMultiTouch { generation, native })
+                }
+                NativeContact::Cancel => ViewportContact::Cancel(generation),
+            };
+            report(event);
+        },
+    );
+}
+
+/// Viewport-aware input that includes completed two-contact gestures but does not stream pans.
+pub fn viewport_touch_contact_loop(
+    path: String,
+    generation: &ViewportGeneration,
+    mut report: impl FnMut(ViewportContact),
+) {
+    read_touch_stream(
+        path,
+        || generation.current(),
+        || 0,
+        false,
+        |event, generation, _| {
+            let event = match event {
+                NativeContact::Gesture(touch) => ViewportContact::Gesture(ViewportEvent {
+                    generation,
+                    native: NativeInput::Touch(touch),
+                }),
+                NativeContact::Pan(native) => {
+                    ViewportContact::Pan(ViewportPan { generation, native })
+                }
+                NativeContact::MultiTouch(native) => {
+                    ViewportContact::MultiTouch(ViewportMultiTouch { generation, native })
+                }
+                NativeContact::Cancel => ViewportContact::Cancel(generation),
             };
             report(event);
         },

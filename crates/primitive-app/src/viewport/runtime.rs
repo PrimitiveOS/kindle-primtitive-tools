@@ -8,7 +8,7 @@ use std::{
 use kl_core::viewport::ViewportTransform;
 use primitive_input::pan::TouchPan;
 use primitive_input::viewport::{
-    NativeInput, ResolvedInput, ViewportEvent, ViewportGeneration, ViewportPan,
+    NativeInput, ResolvedInput, ViewportEvent, ViewportGeneration, ViewportMultiTouch, ViewportPan,
 };
 
 use super::{
@@ -81,6 +81,13 @@ impl Session {
             self.retry_at = None;
         }
         resolved
+    }
+
+    pub(crate) fn resolve_multi_touch(
+        &self,
+        input: ViewportMultiTouch,
+    ) -> Option<primitive_ui::MultiTouch> {
+        self.runtime.resolve_multi_touch(input)
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -203,6 +210,16 @@ impl Runtime {
     }
 
     pub(crate) fn resolve(&self, input: ViewportEvent) -> Option<ResolvedInput> {
+        let ready = self.ready.as_ref()?;
+        (ready.viewport.generation == self.input.current())
+            .then(|| input.resolve(&self.input, ready.viewport.turn))
+            .flatten()
+    }
+
+    pub(crate) fn resolve_multi_touch(
+        &self,
+        input: ViewportMultiTouch,
+    ) -> Option<primitive_ui::MultiTouch> {
         let ready = self.ready.as_ref()?;
         (ready.viewport.generation == self.input.current())
             .then(|| input.resolve(&self.input, ready.viewport.turn))

@@ -1,7 +1,7 @@
 //! Opt-in contact movement, before the release gesture, in screen coordinates.
 use std::time::Duration;
 
-use crate::{turn_point, Input};
+use crate::{project_multitouch, turn_point, Input, MultiTouch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanPhase {
@@ -41,11 +41,14 @@ impl TouchPan {
 pub enum ContactEvent {
     Gesture(Input, f32),
     Pan(TouchPan),
+    MultiTouch(MultiTouch),
+    Cancel,
 }
 
 pub fn legacy_contact_loop(
     path: String,
     generation: &crate::viewport::ViewportGeneration,
+    stream_pan: bool,
     mut report: impl FnMut(u64, ContactEvent),
 ) {
     use crate::{read_touch_stream, NativeContact, TURN};
@@ -55,7 +58,7 @@ pub fn legacy_contact_loop(
         path,
         || generation.current(),
         || TURN.load(Ordering::Relaxed),
-        true,
+        stream_pan,
         |event, generation, turn| {
             let project = |(x, y)| turn_point(turn, x, y);
             let event = match event {
@@ -64,6 +67,10 @@ pub fn legacy_contact_loop(
                     ContactEvent::Gesture(input, origin.0)
                 }
                 NativeContact::Pan(pan) => ContactEvent::Pan(pan.project(project)),
+                NativeContact::MultiTouch(gesture) => {
+                    ContactEvent::MultiTouch(project_multitouch(gesture, project))
+                }
+                NativeContact::Cancel => ContactEvent::Cancel,
             };
             report(generation, event);
         },

@@ -89,6 +89,11 @@ pub trait App {
         Change::None
     }
 
+    /// Clear any visual or selection state created by an interrupted single-finger hold.
+    fn cancel_touch(&mut self) -> Change {
+        Change::None
+    }
+
     /// A swipe with its horizontal start in screen coordinates.
     fn swipe(&mut self, input: Input, _start_x: f32) -> Change {
         self.input(input)
@@ -285,6 +290,14 @@ impl Lifecycle {
         change
     }
 
+    pub fn cancel_touch(&mut self, app: &mut impl App) -> Change {
+        if self.state != State::Awake || self.usb_drive {
+            Change::None
+        } else {
+            app.cancel_touch()
+        }
+    }
+
     fn dispatch_input(
         &mut self,
         app: &mut impl App,
@@ -463,6 +476,11 @@ fn follow_redraw_signal(events: mpsc::Sender<Event>) {
 enum Event {
     Input(Input, Option<f32>),
     MultiTouch(MultiTouch),
+    LegacyMultiTouch(u64, MultiTouch),
+    ViewportMultiTouch(input::viewport::ViewportMultiTouch),
+    CancelTouch,
+    LegacyCancel(u64),
+    ViewportCancel(u64),
     ViewportInput(input::viewport::ViewportEvent, Option<u64>),
     Pan(TouchPan),
     LegacyPan(u64, TouchPan),
@@ -579,43 +597,61 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
     }
     let (tx, rx) = mpsc::channel();
     let live_pan = app.live_touch_pan();
-    let legacy_pan_generation = (live_pan && viewport.is_none())
+    let legacy_input_generation = viewport
+        .is_none()
         .then(|| Arc::new(input::viewport::ViewportGeneration::default()));
     if let Some(path) = input::find(profile::ACTIVE.touch_name) {
         let events = tx.clone();
         let generation = viewport.as_ref().map(ViewportSession::input_generation);
-        let legacy_pan_generation = legacy_pan_generation.clone();
+        let legacy_input_generation = legacy_input_generation.clone();
         thread::spawn(move || {
             if let Some(generation) = generation {
+                use input::viewport::ViewportContact;
                 if live_pan {
-                    use input::viewport::ViewportContact;
                     input::viewport::viewport_contact_loop(path, &generation, |event| {
                         let event = match event {
                             ViewportContact::Gesture(gesture) => {
                                 Event::ViewportInput(gesture, None)
                             }
                             ViewportContact::Pan(pan) => Event::ViewportPan(pan),
+                            ViewportContact::MultiTouch(gesture) => {
+                                Event::ViewportMultiTouch(gesture)
+                            }
+                            ViewportContact::Cancel(generation) => {
+                                Event::ViewportCancel(generation)
+                            }
                         };
                         let _ = events.send(event);
                     });
                 } else {
-                    input::viewport::viewport_touch_loop(path, &generation, |event| {
-                        let _ = events.send(Event::ViewportInput(event, None));
+                    input::viewport::viewport_touch_contact_loop(path, &generation, |event| {
+                        let event = match event {
+                            ViewportContact::Gesture(gesture) => {
+                                Event::ViewportInput(gesture, None)
+                            }
+                            ViewportContact::Pan(pan) => Event::ViewportPan(pan),
+                            ViewportContact::MultiTouch(gesture) => {
+                                Event::ViewportMultiTouch(gesture)
+                            }
+                            ViewportContact::Cancel(generation) => {
+                                Event::ViewportCancel(generation)
+                            }
+                        };
+                        let _ = events.send(event);
                     });
                 }
-            } else if let Some(generation) = legacy_pan_generation {
+            } else if let Some(generation) = legacy_input_generation {
                 use input::pan::ContactEvent;
-                input::pan::legacy_contact_loop(path, &generation, |generation, event| {
+                input::pan::legacy_contact_loop(path, &generation, live_pan, |generation, event| {
                     let event = match event {
                         ContactEvent::Gesture(input, x) => Event::Input(input, Some(x)),
                         ContactEvent::Pan(pan) => Event::LegacyPan(generation, pan),
+                        ContactEvent::MultiTouch(gesture) => {
+                            Event::LegacyMultiTouch(generation, gesture)
+                        }
+                        ContactEvent::Cancel => Event::LegacyCancel(generation),
                     };
                     let _ = events.send(event);
-                });
-            } else {
-                input::touch_loop_with_origin(path, |input, start_x| {
-                    let origin = matches!(input, Input::Swipe { .. }).then_some(start_x);
-                    let _ = events.send(Event::Input(input, origin));
                 });
             }
         });
@@ -736,7 +772,7 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
         if usb_changed {
             if let Some(viewport) = &mut viewport {
                 viewport.invalidate();
-            } else if let Some(generation) = &legacy_pan_generation {
+            } else if let Some(generation) = &legacy_input_generation {
                 generation.advance();
             }
         }
@@ -748,11 +784,27 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                 .map_or(Event::Redraw, |resolved| {
                     Event::Input(resolved.input, resolved.touch_origin.map(|(x, _)| x))
                 }),
+            Event::ViewportMultiTouch(raw) => viewport
+                .as_ref()
+                .and_then(|viewport| viewport.resolve_multi_touch(raw))
+                .map_or(Event::Redraw, Event::MultiTouch),
+            Event::ViewportCancel(generation) => viewport
+                .as_ref()
+                .filter(|viewport| viewport.input_generation().current() == generation)
+                .map_or(Event::Redraw, |_| Event::CancelTouch),
+            Event::LegacyCancel(generation) => legacy_input_generation
+                .as_ref()
+                .filter(|current| current.current() == generation)
+                .map_or(Event::Redraw, |_| Event::CancelTouch),
+            Event::LegacyMultiTouch(generation, gesture) => legacy_input_generation
+                .as_ref()
+                .filter(|current| current.current() == generation)
+                .map_or(Event::Redraw, |_| Event::MultiTouch(gesture)),
             Event::ViewportPan(raw) => viewport
                 .as_mut()
                 .and_then(|viewport| viewport.resolve_pan(raw, &display))
                 .map_or(Event::Redraw, Event::Pan),
-            Event::LegacyPan(generation, pan) => legacy_pan_generation
+            Event::LegacyPan(generation, pan) => legacy_input_generation
                 .as_ref()
                 .filter(|current| current.current() == generation)
                 .map_or(Event::Redraw, |_| Event::Pan(pan)),
@@ -780,6 +832,7 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
             Ok(Event::MultiTouch(gesture)) => {
                 lifecycle.multi_touch(&mut app, gesture, on_save_error)
             }
+            Ok(Event::CancelTouch) => lifecycle.cancel_touch(&mut app),
             Ok(Event::Input(input, start_x)) => {
                 let mut feedback_ok = true;
                 if !usb_changed && (viewport.is_some() || !turn_publisher.needs_frame(turn)) {
@@ -822,7 +875,7 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
         if was_awake && !lifecycle.is_awake() {
             if let Some(viewport) = &mut viewport {
                 viewport.invalidate();
-            } else if let Some(generation) = &legacy_pan_generation {
+            } else if let Some(generation) = &legacy_input_generation {
                 generation.advance();
             }
         }
@@ -837,7 +890,7 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
             turn = Turn::resolve(app.preferred_rotation(), inherited_rotation);
             let old_rotation = settings.rotation;
             if turn.rotation != old_rotation {
-                if let Some(generation) = &legacy_pan_generation {
+                if let Some(generation) = &legacy_input_generation {
                     generation.advance();
                 }
                 settings.rotation = turn.rotation;
