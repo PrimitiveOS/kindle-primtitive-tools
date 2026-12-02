@@ -34,10 +34,27 @@ const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const KEY_PAGEUP: u16 = profile::ACTIVE.page_back_key;
 const KEY_PAGEDOWN: u16 = profile::ACTIVE.page_forward_key;
-const HOLD_START: Duration = Duration::from_millis(800);
+const DEFAULT_LONG_PRESS_INTERVAL_MS: u32 = 500;
+const DEFAULT_SWIPE_INTERVAL_MS: u32 = 900;
+const MAX_LONG_PRESS_INTERVAL_MS: u32 = 19_900;
+static LONG_PRESS_INTERVAL_MS: AtomicU32 = AtomicU32::new(DEFAULT_LONG_PRESS_INTERVAL_MS);
+static SWIPE_INTERVAL_MS: AtomicU32 = AtomicU32::new(DEFAULT_SWIPE_INTERVAL_MS);
 const HOLD_PAN_INTERVAL: Duration = Duration::from_millis(200);
 const HOLD_PAN_MIN_DISTANCE: f32 = 6.0;
 const PAN_START_DISTANCE: f32 = 40.0;
+
+/// Set the app's press and swipe recognition intervals without restarting its input loop.
+pub fn set_gesture_intervals(long_press_ms: u32, swipe_ms: u32) {
+    LONG_PRESS_INTERVAL_MS.store(
+        long_press_ms.clamp(100, MAX_LONG_PRESS_INTERVAL_MS),
+        Ordering::Relaxed,
+    );
+    SWIPE_INTERVAL_MS.store(swipe_ms.clamp(100, 2_000), Ordering::Relaxed);
+}
+
+fn long_press_interval() -> Duration {
+    Duration::from_millis(u64::from(LONG_PRESS_INTERVAL_MS.load(Ordering::Relaxed)))
+}
 
 /// Turn a point from the panel's native (upright) frame into the screen's frame.
 pub fn turn_point(turn: u32, x: f32, y: f32) -> (f32, f32) {
@@ -141,14 +158,14 @@ fn held_milliseconds(duration: Duration) -> u32 {
 }
 
 fn is_hold_threshold_reached(duration: Duration) -> bool {
-    duration >= HOLD_START
+    duration >= long_press_interval()
 }
 
 /// The gesture for a finished touch: from its start and end points and how long it was held.
 pub fn gesture(start: (f32, f32), end: (f32, f32), held: Duration) -> Input {
     let (dx, dy) = (end.0 - start.0, end.1 - start.1);
     let still = dx.abs() < PAN_START_DISTANCE && dy.abs() < PAN_START_DISTANCE;
-    if still && held < Duration::from_millis(800) {
+    if still && held < long_press_interval() {
         Input::Tap(start.0, start.1)
     } else if still {
         Input::LongTap(start.0, start.1)
@@ -239,7 +256,7 @@ impl<Generation: Copy> Contact<Generation> {
 
     fn timeout(&self, now: Instant) -> Option<Duration> {
         (self.first.is_some() && !self.hold_started && self.pan_started_at.is_none())
-            .then(|| HOLD_START.saturating_sub(now.duration_since(self.pressed_at)))
+            .then(|| long_press_interval().saturating_sub(now.duration_since(self.pressed_at)))
     }
 
     fn emit(&self, phase: TouchPhase, report: &mut impl FnMut(NativeTouch, Generation, u32)) {
@@ -311,7 +328,7 @@ impl<Generation: Copy> Contact<Generation> {
         }
         if self.pan_started_at.is_none() {
             let (start, _) = self.first?;
-            if now.duration_since(self.pressed_at) >= HOLD_START
+            if now.duration_since(self.pressed_at) >= long_press_interval()
                 || (self.last.0 - start.0)
                     .abs()
                     .max((self.last.1 - start.1).abs())
