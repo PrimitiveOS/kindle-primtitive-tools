@@ -268,6 +268,23 @@ impl Lifecycle {
         change
     }
 
+    /// Route a classified multi-touch gesture through the normal app lifecycle.
+    pub fn multi_touch(
+        &mut self,
+        app: &mut impl App,
+        gesture: MultiTouch,
+        on_save_error: impl FnOnce(io::Error),
+    ) -> Change {
+        if self.usb_drive || !self.is_awake() {
+            return Change::None;
+        }
+        let change = app.multi_touch(gesture);
+        if change == Change::Exit && !self.finish(app, on_save_error) {
+            return Change::None;
+        }
+        change
+    }
+
     fn dispatch_input(
         &mut self,
         app: &mut impl App,
@@ -445,6 +462,7 @@ fn follow_redraw_signal(events: mpsc::Sender<Event>) {
 
 enum Event {
     Input(Input, Option<f32>),
+    MultiTouch(MultiTouch),
     ViewportInput(input::viewport::ViewportEvent, Option<u64>),
     Pan(TouchPan),
     LegacyPan(u64, TouchPan),
@@ -758,6 +776,9 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                     pan.phase = PanPhase::Cancel;
                 }
                 lifecycle.pan(&mut app, pan, on_save_error)
+            }
+            Ok(Event::MultiTouch(gesture)) => {
+                lifecycle.multi_touch(&mut app, gesture, on_save_error)
             }
             Ok(Event::Input(input, start_x)) => {
                 let mut feedback_ok = true;
