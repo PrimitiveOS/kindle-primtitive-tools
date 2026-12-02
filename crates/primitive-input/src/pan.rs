@@ -1,13 +1,42 @@
 //! Opt-in contact movement, before the release gesture, in screen coordinates.
 use std::time::Duration;
 
-use crate::{project_multitouch, turn_point, Input, MultiTouch};
+use crate::{Input, MultiTouch, project_multitouch, turn_point};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanPhase {
     Move,
     Release,
     Cancel,
+}
+
+/// One stage in KOReader's two-contact hold lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiTouchHoldPhase {
+    Start,
+    Pan,
+    Release,
+    Cancel,
+}
+
+/// A live two-finger hold, expressed as the path of the contacts' midpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MultiTouchHold {
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+    /// Time since the second contact went down.
+    pub elapsed: Duration,
+    pub phase: MultiTouchHoldPhase,
+}
+
+impl MultiTouchHold {
+    pub(crate) fn project(self, project: impl Fn((f32, f32)) -> (f32, f32)) -> Self {
+        Self {
+            start: project(self.start),
+            end: project(self.end),
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +71,7 @@ pub enum ContactEvent {
     Gesture(Input, f32),
     Pan(TouchPan),
     MultiTouch(MultiTouch),
+    MultiTouchHold(MultiTouchHold),
     Cancel,
 }
 
@@ -51,7 +81,7 @@ pub fn legacy_contact_loop(
     stream_pan: bool,
     mut report: impl FnMut(u64, ContactEvent),
 ) {
-    use crate::{read_touch_stream, NativeContact, TURN};
+    use crate::{NativeContact, TURN, read_touch_stream};
     use std::sync::atomic::Ordering;
 
     read_touch_stream(
@@ -69,6 +99,9 @@ pub fn legacy_contact_loop(
                 NativeContact::Pan(pan) => ContactEvent::Pan(pan.project(project)),
                 NativeContact::MultiTouch(gesture) => {
                     ContactEvent::MultiTouch(project_multitouch(gesture, project))
+                }
+                NativeContact::MultiTouchHold(hold) => {
+                    ContactEvent::MultiTouchHold(hold.project(project))
                 }
                 NativeContact::Cancel => ContactEvent::Cancel,
             };

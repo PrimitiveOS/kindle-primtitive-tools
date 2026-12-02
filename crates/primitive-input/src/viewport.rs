@@ -7,10 +7,10 @@ use std::{
 
 use kl_core::viewport::LogicalTurn;
 
-use crate::pan::TouchPan;
+use crate::pan::{MultiTouchHold, TouchPan};
 use crate::{
-    gesture, page_button_for, project_multitouch, read_buttons_with_clock, read_touch_stream,
-    read_touches, Input, MultiTouch, NATIVE_H, NATIVE_W,
+    Input, MultiTouch, NATIVE_H, NATIVE_W, gesture, page_button_for, project_multitouch,
+    read_buttons_with_clock, read_touch_stream, read_touches,
 };
 
 /// Advance when the visible viewport or its owner changes. Share this instance
@@ -95,10 +95,27 @@ pub struct ViewportMultiTouch {
     pub native: MultiTouch,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportMultiTouchHold {
+    pub generation: u64,
+    pub native: MultiTouchHold,
+}
+
 impl ViewportMultiTouch {
     pub fn resolve(self, generation: &ViewportGeneration, turn: LogicalTurn) -> Option<MultiTouch> {
         (self.generation == generation.current())
             .then(|| project_multitouch(self.native, |point| screen_point(turn, point)))
+    }
+}
+
+impl ViewportMultiTouchHold {
+    pub fn resolve(
+        self,
+        generation: &ViewportGeneration,
+        turn: LogicalTurn,
+    ) -> Option<MultiTouchHold> {
+        (self.generation == generation.current())
+            .then(|| self.native.project(|point| screen_point(turn, point)))
     }
 }
 
@@ -114,6 +131,7 @@ pub enum ViewportContact {
     Gesture(ViewportEvent),
     Pan(ViewportPan),
     MultiTouch(ViewportMultiTouch),
+    MultiTouchHold(ViewportMultiTouchHold),
     Cancel(u64),
 }
 
@@ -181,7 +199,7 @@ pub fn viewport_contact_loop(
     generation: &ViewportGeneration,
     mut report: impl FnMut(ViewportContact),
 ) {
-    use crate::{read_touch_stream, NativeContact};
+    use crate::{NativeContact, read_touch_stream};
 
     read_touch_stream(
         path,
@@ -199,6 +217,9 @@ pub fn viewport_contact_loop(
                 }
                 NativeContact::MultiTouch(native) => {
                     ViewportContact::MultiTouch(ViewportMultiTouch { generation, native })
+                }
+                NativeContact::MultiTouchHold(native) => {
+                    ViewportContact::MultiTouchHold(ViewportMultiTouchHold { generation, native })
                 }
                 NativeContact::Cancel => ViewportContact::Cancel(generation),
             };
@@ -229,6 +250,9 @@ pub fn viewport_touch_contact_loop(
                 }
                 NativeContact::MultiTouch(native) => {
                     ViewportContact::MultiTouch(ViewportMultiTouch { generation, native })
+                }
+                NativeContact::MultiTouchHold(native) => {
+                    ViewportContact::MultiTouchHold(ViewportMultiTouchHold { generation, native })
                 }
                 NativeContact::Cancel => ViewportContact::Cancel(generation),
             };
@@ -276,7 +300,7 @@ fn read_viewport_buttons(
 mod tests {
     use super::*;
     use crate::{Contact, KEY_PAGEDOWN, KEY_PAGEUP};
-    use kl_core::{viewport::ViewportTransform, Layout, Screen, Ui};
+    use kl_core::{Layout, Screen, Ui, viewport::ViewportTransform};
     use std::time::Instant;
 
     #[test]
@@ -320,6 +344,27 @@ mod tests {
             generation.advance();
             assert!(event.resolve(&generation, turn).is_none());
         }
+    }
+
+    #[test]
+    fn live_two_finger_hold_projects_each_phase_and_rejects_a_stale_generation() {
+        let generation = ViewportGeneration::default();
+        let event = ViewportMultiTouchHold {
+            generation: generation.current(),
+            native: MultiTouchHold {
+                start: (100.0, 200.0),
+                end: (150.0, 260.0),
+                elapsed: Duration::from_millis(800),
+                phase: crate::pan::MultiTouchHoldPhase::Pan,
+            },
+        };
+        let projected = event.resolve(&generation, LogicalTurn::Clockwise).unwrap();
+        assert_eq!(projected.start, (NATIVE_H as f32 - 1.0 - 200.0, 100.0));
+        assert_eq!(projected.end, (NATIVE_H as f32 - 1.0 - 260.0, 150.0));
+        assert_eq!(projected.phase, event.native.phase);
+        assert_eq!(projected.elapsed, event.native.elapsed);
+        generation.advance();
+        assert!(event.resolve(&generation, LogicalTurn::Clockwise).is_none());
     }
 
     #[test]
@@ -410,9 +455,11 @@ mod tests {
         old.finish(pressed + Duration::from_millis(1_200), &mut report);
         assert_eq!(events.len(), 3);
         assert!(events.iter().all(|event| event.generation == 0));
-        assert!(events
-            .iter()
-            .all(|event| event.resolve(&generation, turn).is_none()));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.resolve(&generation, turn).is_none())
+        );
         assert!(matches!(
             events[0].native,
             NativeInput::Touch(NativeTouch {
@@ -472,9 +519,11 @@ mod tests {
                 },
             ]
         );
-        assert!(resolved
-            .iter()
-            .all(|event| event.touch_origin == Some((first_x, 18.0))));
+        assert!(
+            resolved
+                .iter()
+                .all(|event| event.touch_origin == Some((first_x, 18.0)))
+        );
     }
 
     #[test]

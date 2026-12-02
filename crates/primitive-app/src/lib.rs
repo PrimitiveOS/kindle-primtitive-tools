@@ -61,7 +61,7 @@ pub mod viewport;
 use orientation::{Publisher as TurnPublisher, Turn};
 use viewport::runtime::Session as ViewportSession;
 
-pub use input::pan::{PanPhase, TouchPan};
+pub use input::pan::{MultiTouchHold, MultiTouchHoldPhase, PanPhase, TouchPan};
 pub use kl_core::Rotation;
 pub use kl_kindle::{
     device as kindle_device, display, eink, input as kindle_input, profile as kindle_profile,
@@ -86,6 +86,11 @@ pub trait App {
 
     /// A classified two-finger gesture. The default ignores it.
     fn multi_touch(&mut self, _gesture: MultiTouch) -> Change {
+        Change::None
+    }
+
+    /// A live two-finger hold, including its hold-pan and release lifecycle.
+    fn multi_touch_hold(&mut self, _hold: MultiTouchHold) -> Change {
         Change::None
     }
 
@@ -290,6 +295,23 @@ impl Lifecycle {
         change
     }
 
+    /// Route one stage of a live two-finger hold through the normal app lifecycle.
+    pub fn multi_touch_hold(
+        &mut self,
+        app: &mut impl App,
+        hold: MultiTouchHold,
+        on_save_error: impl FnOnce(io::Error),
+    ) -> Change {
+        if self.usb_drive || !self.is_awake() {
+            return Change::None;
+        }
+        let change = app.multi_touch_hold(hold);
+        if change == Change::Exit && !self.finish(app, on_save_error) {
+            return Change::None;
+        }
+        change
+    }
+
     pub fn cancel_touch(&mut self, app: &mut impl App) -> Change {
         if self.state != State::Awake || self.usb_drive {
             Change::None
@@ -478,6 +500,9 @@ enum Event {
     MultiTouch(MultiTouch),
     LegacyMultiTouch(u64, MultiTouch),
     ViewportMultiTouch(input::viewport::ViewportMultiTouch),
+    MultiTouchHold(MultiTouchHold),
+    LegacyMultiTouchHold(u64, MultiTouchHold),
+    ViewportMultiTouchHold(input::viewport::ViewportMultiTouchHold),
     CancelTouch,
     LegacyCancel(u64),
     ViewportCancel(u64),
@@ -617,6 +642,9 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                             ViewportContact::MultiTouch(gesture) => {
                                 Event::ViewportMultiTouch(gesture)
                             }
+                            ViewportContact::MultiTouchHold(hold) => {
+                                Event::ViewportMultiTouchHold(hold)
+                            }
                             ViewportContact::Cancel(generation) => {
                                 Event::ViewportCancel(generation)
                             }
@@ -633,6 +661,9 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                             ViewportContact::MultiTouch(gesture) => {
                                 Event::ViewportMultiTouch(gesture)
                             }
+                            ViewportContact::MultiTouchHold(hold) => {
+                                Event::ViewportMultiTouchHold(hold)
+                            }
                             ViewportContact::Cancel(generation) => {
                                 Event::ViewportCancel(generation)
                             }
@@ -648,6 +679,9 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                         ContactEvent::Pan(pan) => Event::LegacyPan(generation, pan),
                         ContactEvent::MultiTouch(gesture) => {
                             Event::LegacyMultiTouch(generation, gesture)
+                        }
+                        ContactEvent::MultiTouchHold(hold) => {
+                            Event::LegacyMultiTouchHold(generation, hold)
                         }
                         ContactEvent::Cancel => Event::LegacyCancel(generation),
                     };
@@ -788,6 +822,10 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                 .as_ref()
                 .and_then(|viewport| viewport.resolve_multi_touch(raw))
                 .map_or(Event::Redraw, Event::MultiTouch),
+            Event::ViewportMultiTouchHold(raw) => viewport
+                .as_ref()
+                .and_then(|viewport| viewport.resolve_multi_touch_hold(raw))
+                .map_or(Event::Redraw, Event::MultiTouchHold),
             Event::ViewportCancel(generation) => viewport
                 .as_ref()
                 .filter(|viewport| viewport.input_generation().current() == generation)
@@ -800,6 +838,10 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                 .as_ref()
                 .filter(|current| current.current() == generation)
                 .map_or(Event::Redraw, |_| Event::MultiTouch(gesture)),
+            Event::LegacyMultiTouchHold(generation, hold) => legacy_input_generation
+                .as_ref()
+                .filter(|current| current.current() == generation)
+                .map_or(Event::Redraw, |_| Event::MultiTouchHold(hold)),
             Event::ViewportPan(raw) => viewport
                 .as_mut()
                 .and_then(|viewport| viewport.resolve_pan(raw, &display))
@@ -831,6 +873,9 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
             }
             Ok(Event::MultiTouch(gesture)) => {
                 lifecycle.multi_touch(&mut app, gesture, on_save_error)
+            }
+            Ok(Event::MultiTouchHold(hold)) => {
+                lifecycle.multi_touch_hold(&mut app, hold, on_save_error)
             }
             Ok(Event::CancelTouch) => lifecycle.cancel_touch(&mut app),
             Ok(Event::Input(input, start_x)) => {

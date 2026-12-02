@@ -15,7 +15,7 @@ use std::{
 };
 
 pub use kl_core::{Input, MultiTouch, MultiTouchDirection};
-use pan::{PanPhase, TouchPan};
+use pan::{MultiTouchHold, MultiTouchHoldPhase, PanPhase, TouchPan};
 use primitive_device::{log, profile};
 use viewport::{NativeTouch, TouchPhase};
 
@@ -190,7 +190,13 @@ pub fn find(name_hint: &str) -> Option<String> {
 fn abs_range(file: &File, code: u16) -> Option<AbsInfo> {
     let mut info = AbsInfo::default();
     // SAFETY: AbsInfo is plain data of the size encoded in the request.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), eviocgabs(code) as _, &mut info as *mut AbsInfo) };
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            eviocgabs(code) as _,
+            &mut info as *mut AbsInfo,
+        )
+    };
     (rc == 0).then_some(info)
 }
 
@@ -248,7 +254,11 @@ pub fn gesture(start: (f32, f32), end: (f32, f32), held: Duration) -> Input {
     } else if still {
         Input::LongTap(start.0, start.1)
     } else {
-        Input::Swipe { dx, dy, start_y: start.1 }
+        Input::Swipe {
+            dx,
+            dy,
+            start_y: start.1,
+        }
     }
 }
 
@@ -316,6 +326,7 @@ enum NativeContact {
     Gesture(NativeTouch),
     Pan(TouchPan),
     MultiTouch(MultiTouch),
+    MultiTouchHold(MultiTouchHold),
     Cancel,
 }
 
@@ -344,6 +355,113 @@ struct TouchCycle<Generation> {
     tracks: Vec<ContactTrack>,
     saw_two_contacts: bool,
     invalid: bool,
+    hold_started: Option<Instant>,
+    hold_pan_at: Option<Instant>,
+    hold_finished: bool,
+}
+
+impl<Generation> TouchCycle<Generation> {
+    fn hold_deadline(&self) -> Option<Instant> {
+        if self.invalid
+            || self.hold_started.is_some()
+            || self.tracks.len() != 2
+            || self.tracks.iter().any(|track| track.pan_started.is_some())
+        {
+            return None;
+        }
+        self.tracks
+            .iter()
+            .map(|track| track.started)
+            .max()
+            .map(|second_contact| second_contact + long_press_interval())
+    }
+
+    fn timeout(&self, now: Instant) -> Option<Duration> {
+        self.tracks
+            .iter()
+            .all(|track| track.ended.is_none())
+            .then(|| self.hold_deadline())
+            .flatten()
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn midpoint(&self, initial: bool) -> Option<(f32, f32)> {
+        let first = self.tracks.first()?;
+        let second = self.tracks.get(1)?;
+        let first = if initial { first.start? } else { first.last? };
+        let second = if initial { second.start? } else { second.last? };
+        Some(((first.0 + second.0) / 2.0, (first.1 + second.1) / 2.0))
+    }
+
+    fn start_hold(&mut self, now: Instant) -> Option<MultiTouchHold> {
+        let deadline = self.hold_deadline()?;
+        if self
+            .tracks
+            .iter()
+            .any(|track| track.ended.is_some_and(|ended| ended < deadline))
+        {
+            return None;
+        }
+        let elapsed = now.duration_since(self.tracks.iter().map(|track| track.started).max()?);
+        let start = self.midpoint(true)?;
+        let end = self.midpoint(false)?;
+        self.hold_started = Some(now);
+        Some(MultiTouchHold {
+            start,
+            end,
+            elapsed,
+            phase: MultiTouchHoldPhase::Start,
+        })
+    }
+
+    fn hold_pan(&mut self, now: Instant) -> Option<MultiTouchHold> {
+        if self.hold_started.is_none()
+            || self.hold_finished
+            || self
+                .hold_pan_at
+                .is_some_and(|last| now.duration_since(last) < HOLD_PAN_INTERVAL)
+        {
+            return None;
+        }
+        let [first, second] = self.tracks.as_slice() else {
+            return None;
+        };
+        let (first_start, first_end) = (first.start?, first.last?);
+        let (second_start, second_end) = (second.start?, second.last?);
+        let first_delta = (first_end.0 - first_start.0, first_end.1 - first_start.1);
+        let second_delta = (second_end.0 - second_start.0, second_end.1 - second_start.1);
+        let first_direction = swipe_direction(first_delta.0, first_delta.1)?;
+        let second_direction = swipe_direction(second_delta.0, second_delta.1)?;
+        if first_direction != second_direction
+            || first_delta.0.abs().max(first_delta.1.abs()) < TWO_FINGER_PAN_AXIS_PX
+            || second_delta.0.abs().max(second_delta.1.abs()) < TWO_FINGER_PAN_AXIS_PX
+        {
+            return None;
+        }
+        let hold_start = self.midpoint(true)?;
+        let hold_end = self.midpoint(false)?;
+        self.hold_pan_at = Some(now);
+        Some(MultiTouchHold {
+            start: hold_start,
+            end: hold_end,
+            elapsed: now.duration_since(self.hold_started?),
+            phase: MultiTouchHoldPhase::Pan,
+        })
+    }
+
+    fn finish_hold(&mut self, now: Instant, phase: MultiTouchHoldPhase) -> Option<MultiTouchHold> {
+        self.hold_started?;
+        if self.hold_finished {
+            return None;
+        }
+        self.hold_finished = true;
+        Some(MultiTouchHold {
+            start: self.midpoint(true)?,
+            end: self.midpoint(false)?,
+            elapsed: now.duration_since(self.hold_started?),
+            phase,
+        })
+    }
 }
 
 fn update_track(track: &mut ContactTrack, point: (f32, f32), now: Instant) {
@@ -485,11 +603,7 @@ fn swipe_direction(dx: f32, dy: f32) -> Option<u8> {
             (false, false) => 7,
         }
     } else if ax > ay {
-        if dx > 0.0 {
-            2
-        } else {
-            6
-        }
+        if dx > 0.0 { 2 } else { 6 }
     } else if dy > 0.0 {
         4
     } else {
@@ -513,8 +627,10 @@ fn incomplete_multitouch_fallback(tracks: &[ContactTrack]) -> Option<NativeTouch
             phase: TouchPhase::Finished(ended.duration_since(track.started)),
         });
     }
-    let [(first, _, first_end, first_time), (second, _, second_end, second_time)] =
-        valid.as_slice()
+    let [
+        (first, _, first_end, first_time),
+        (second, _, second_end, second_time),
+    ] = valid.as_slice()
     else {
         return None;
     };
@@ -721,18 +837,36 @@ fn read_touch_stream<Generation: Copy>(
     let mut contact: Option<Contact<Generation>> = None;
     let mut cycle: Option<TouchCycle<Generation>> = None;
     loop {
-        let timeout = contact
-            .as_ref()
-            .and_then(|touch| touch.timeout(Instant::now()));
+        let now = Instant::now();
+        let contact_timeout = contact.as_ref().and_then(|touch| touch.timeout(now));
+        let hold_timeout = cycle.as_ref().and_then(|cycle| cycle.timeout(now));
+        let timeout = match (contact_timeout, hold_timeout) {
+            (Some(contact), Some(hold)) => Some(contact.min(hold)),
+            (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
+            (None, None) => None,
+        };
         let ready = match wait_for_event(&file, timeout) {
             Ok(ready) => ready,
             Err(error) => return log(&format!("touch poll failed: {error}")),
         };
         if !ready {
+            let now = Instant::now();
             if let Some(touch) = contact.as_mut() {
-                touch.idle(Instant::now(), &mut |touch, generation, turn| {
+                touch.idle(now, &mut |touch, generation, turn| {
                     report(NativeContact::Gesture(touch), generation, turn);
                 });
+            }
+            if let Some(cycle) = cycle.as_mut()
+                && cycle
+                    .hold_deadline()
+                    .is_some_and(|deadline| deadline <= now)
+                && let Some(hold) = cycle.start_hold(now)
+            {
+                report(
+                    NativeContact::MultiTouchHold(hold),
+                    cycle.generation,
+                    cycle.turn,
+                );
             }
             continue;
         }
@@ -777,6 +911,13 @@ fn read_touch_stream<Generation: Copy>(
                     }
                     if index >= 2 {
                         cycle.invalid = true;
+                        if let Some(hold) = cycle.finish_hold(now, MultiTouchHoldPhase::Cancel) {
+                            report(
+                                NativeContact::MultiTouchHold(hold),
+                                cycle.generation,
+                                cycle.turn,
+                            );
+                        }
                     }
                 }
                 let slot = &mut slots[current_slot];
@@ -851,6 +992,38 @@ fn read_touch_stream<Generation: Copy>(
                     .iter()
                     .filter(|slot| slot.tracking_id.is_some())
                     .count();
+                if let Some(cycle) = cycle.as_mut() {
+                    if active <= 2
+                        && cycle
+                            .hold_deadline()
+                            .is_some_and(|deadline| deadline <= now)
+                        && let Some(hold) = cycle.start_hold(now)
+                    {
+                        report(
+                            NativeContact::MultiTouchHold(hold),
+                            cycle.generation,
+                            cycle.turn,
+                        );
+                    }
+                    if active == 2
+                        && let Some(hold) = cycle.hold_pan(now)
+                    {
+                        report(
+                            NativeContact::MultiTouchHold(hold),
+                            cycle.generation,
+                            cycle.turn,
+                        );
+                    }
+                    if active < 2
+                        && let Some(hold) = cycle.finish_hold(now, MultiTouchHoldPhase::Release)
+                    {
+                        report(
+                            NativeContact::MultiTouchHold(hold),
+                            cycle.generation,
+                            cycle.turn,
+                        );
+                    }
+                }
                 if let Some(touch) = contact.as_mut() {
                     if active == 1 {
                         let slot = slots.iter().find(|slot| slot.tracking_id.is_some());
@@ -876,7 +1049,10 @@ fn read_touch_stream<Generation: Copy>(
                 }
                 if active == 0 {
                     if let Some(finished) = cycle.take() {
-                        if finished.saw_two_contacts {
+                        if finished.saw_two_contacts
+                            && finished.hold_started.is_none()
+                            && !finished.hold_finished
+                        {
                             if !finished.invalid {
                                 if let Some(gesture) = classify_multitouch(&finished.tracks) {
                                     report(
@@ -950,7 +1126,9 @@ fn read_buttons_with_clock(path: String, timed: bool, mut report: impl FnMut(u16
             continue;
         }
         if matches!(ev.code, KEY_PAGEUP | KEY_PAGEDOWN) {
-            let time = monotonic.then(|| monotonic_micros(ev.tv_sec.into(), ev.tv_usec.into())).flatten();
+            let time = monotonic
+                .then(|| monotonic_micros(ev.tv_sec.into(), ev.tv_usec.into()))
+                .flatten();
             if monotonic && time.is_none() {
                 continue;
             }
@@ -971,7 +1149,10 @@ fn monotonic_micros(seconds: i64, micros: i64) -> Option<u64> {
     if !(0..1_000_000).contains(&micros) {
         return None;
     }
-    u64::try_from(seconds).ok()?.checked_mul(1_000_000)?.checked_add(micros as u64)
+    u64::try_from(seconds)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(micros as u64)
 }
 
 #[cfg(test)]
@@ -1005,9 +1186,22 @@ mod tests {
     #[test]
     fn gestures_by_distance_and_time() {
         let short = Duration::from_millis(100);
-        assert_eq!(gesture((10.0, 10.0), (20.0, 15.0), short), Input::Tap(10.0, 10.0));
-        assert_eq!(gesture((10.0, 10.0), (20.0, 15.0), Duration::from_secs(1)), Input::LongTap(10.0, 10.0));
-        assert_eq!(gesture((500.0, 10.0), (100.0, 30.0), short), Input::Swipe { dx: -400.0, dy: 20.0, start_y: 10.0 });
+        assert_eq!(
+            gesture((10.0, 10.0), (20.0, 15.0), short),
+            Input::Tap(10.0, 10.0)
+        );
+        assert_eq!(
+            gesture((10.0, 10.0), (20.0, 15.0), Duration::from_secs(1)),
+            Input::LongTap(10.0, 10.0)
+        );
+        assert_eq!(
+            gesture((500.0, 10.0), (100.0, 30.0), short),
+            Input::Swipe {
+                dx: -400.0,
+                dy: 20.0,
+                start_y: 10.0
+            }
+        );
     }
 
     #[test]
@@ -1047,6 +1241,145 @@ mod tests {
         assert_eq!(held_milliseconds(Duration::from_millis(1_234)), 1_234);
         assert_eq!(HOLD_PAN_INTERVAL, Duration::from_millis(200));
         assert_eq!(HOLD_PAN_MIN_DISTANCE, 6.0);
+    }
+
+    #[test]
+    fn two_finger_hold_emits_live_start_pan_and_release_once() {
+        let began = Instant::now();
+        let second = began + Duration::from_millis(100);
+        let mut cycle = TouchCycle {
+            generation: 7,
+            turn: 0,
+            tracks: vec![
+                ContactTrack {
+                    start: Some((100.0, 100.0)),
+                    last: Some((100.0, 100.0)),
+                    pan_started: None,
+                    started: began,
+                    ended: None,
+                },
+                ContactTrack {
+                    start: Some((250.0, 100.0)),
+                    last: Some((250.0, 100.0)),
+                    pan_started: None,
+                    started: second,
+                    ended: None,
+                },
+            ],
+            saw_two_contacts: true,
+            invalid: false,
+            hold_started: None,
+            hold_pan_at: None,
+            hold_finished: false,
+        };
+
+        let started_at = second + long_press_interval();
+        let start = cycle.start_hold(started_at).unwrap();
+        assert_eq!(start.phase, MultiTouchHoldPhase::Start);
+        assert_eq!(start.start, (175.0, 100.0));
+        assert_eq!(start.end, (175.0, 100.0));
+        assert_eq!(start.elapsed, long_press_interval());
+
+        cycle.tracks[0].last = Some((180.0, 100.0));
+        cycle.tracks[1].last = Some((330.0, 100.0));
+        let pan = cycle.hold_pan(started_at + HOLD_PAN_INTERVAL).unwrap();
+        assert_eq!(pan.phase, MultiTouchHoldPhase::Pan);
+        assert_eq!(pan.start, (175.0, 100.0));
+        assert_eq!(pan.end, (255.0, 100.0));
+
+        let release = cycle
+            .finish_hold(
+                started_at + Duration::from_millis(250),
+                MultiTouchHoldPhase::Release,
+            )
+            .unwrap();
+        assert_eq!(release.phase, MultiTouchHoldPhase::Release);
+        assert!(
+            cycle
+                .finish_hold(
+                    started_at + Duration::from_millis(300),
+                    MultiTouchHoldPhase::Release
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn two_finger_hold_does_not_start_after_a_contact_lifts_before_the_threshold() {
+        let began = Instant::now();
+        let deadline = began + long_press_interval();
+        let mut cycle = TouchCycle {
+            generation: (),
+            turn: 0,
+            tracks: vec![
+                ContactTrack {
+                    start: Some((100.0, 100.0)),
+                    last: Some((100.0, 100.0)),
+                    pan_started: None,
+                    started: began,
+                    ended: Some(began + Duration::from_millis(300)),
+                },
+                ContactTrack {
+                    start: Some((250.0, 100.0)),
+                    last: Some((250.0, 100.0)),
+                    pan_started: None,
+                    started: began,
+                    ended: None,
+                },
+            ],
+            saw_two_contacts: true,
+            invalid: false,
+            hold_started: None,
+            hold_pan_at: None,
+            hold_finished: false,
+        };
+        assert!(cycle.start_hold(deadline).is_none());
+    }
+
+    #[test]
+    fn extra_contact_cancels_a_live_two_finger_hold() {
+        let began = Instant::now();
+        let mut cycle = TouchCycle {
+            generation: 1,
+            turn: 0,
+            tracks: vec![
+                ContactTrack {
+                    start: Some((100.0, 100.0)),
+                    last: Some((100.0, 100.0)),
+                    pan_started: None,
+                    started: began,
+                    ended: None,
+                },
+                ContactTrack {
+                    start: Some((250.0, 100.0)),
+                    last: Some((250.0, 100.0)),
+                    pan_started: None,
+                    started: began,
+                    ended: None,
+                },
+            ],
+            saw_two_contacts: true,
+            invalid: false,
+            hold_started: None,
+            hold_pan_at: None,
+            hold_finished: false,
+        };
+        cycle.start_hold(began + long_press_interval()).unwrap();
+        cycle.tracks.push(ContactTrack {
+            start: Some((450.0, 100.0)),
+            last: Some((450.0, 100.0)),
+            pan_started: None,
+            started: began + Duration::from_millis(600),
+            ended: None,
+        });
+        let cancel = cycle
+            .finish_hold(
+                began + Duration::from_millis(700),
+                MultiTouchHoldPhase::Cancel,
+            )
+            .unwrap();
+        assert_eq!(cancel.phase, MultiTouchHoldPhase::Cancel);
+        assert_eq!(cancel.start, (175.0, 100.0));
     }
 
     fn track(
