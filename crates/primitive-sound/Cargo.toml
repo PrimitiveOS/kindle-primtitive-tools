@@ -1,0 +1,9 @@
+[package]
+name = "primitive-sound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sound effects and looping music for native PrimitiveOS apps, through the Kindle's player to Bluetooth headphones."
+
+[dependencies]
+libc.workspace = true
