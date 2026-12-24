@@ -41,6 +41,7 @@ impl TouchPan {
 pub enum ContactEvent {
     Gesture(Input, f32),
     Pan(TouchPan),
+    Multi(crate::MultiTouch),
 }
 
 pub fn legacy_contact_loop(
@@ -64,6 +65,7 @@ pub fn legacy_contact_loop(
                     ContactEvent::Gesture(input, origin.0)
                 }
                 NativeContact::Pan(pan) => ContactEvent::Pan(pan.project(project)),
+                NativeContact::Multi(gesture) => ContactEvent::Multi(gesture),
             };
             report(generation, event);
         },

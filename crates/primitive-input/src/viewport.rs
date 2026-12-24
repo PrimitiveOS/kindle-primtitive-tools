@@ -181,6 +181,8 @@ pub fn viewport_contact_loop(
                 NativeContact::Pan(native) => {
                     ViewportContact::Pan(ViewportPan { generation, native })
                 }
+                // Two-finger gestures are not negotiated for viewport apps yet.
+                NativeContact::Multi(_) => return,
             };
             report(event);
         },
