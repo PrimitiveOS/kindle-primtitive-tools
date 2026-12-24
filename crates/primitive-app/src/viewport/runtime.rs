@@ -100,6 +100,8 @@ impl Session {
         self.retry_at.is_some_and(|retry| retry <= Instant::now())
     }
 
+    // The draw state the event loop owns, passed through as it is; grouping it is the runtime's own change.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_app(
         &mut self,
         app: &mut impl App,

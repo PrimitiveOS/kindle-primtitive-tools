@@ -603,7 +603,7 @@ mod tests {
         let transform = ViewportTransform::new((WIDTH, HEIGHT), LogicalTurn::Clockwise, 0).unwrap();
         let before = vec![255; (WIDTH * HEIGHT) as usize];
         let mut logical = before.clone();
-        for row in logical.chunks_exact_mut(HEIGHT as usize).skip(17).take(4) {
+        for row in logical.as_chunks_mut::<{ HEIGHT as usize }>().0.iter_mut().skip(17).take(4) {
             row[..3].fill(0);
         }
         let packed = transform.project(logical).unwrap();

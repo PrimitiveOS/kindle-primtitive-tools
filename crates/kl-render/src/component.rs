@@ -658,7 +658,9 @@ mod tests {
         let legacy_portrait = draw(&mut legacy_portrait);
         let legacy_landscape = draw(&mut legacy_landscape);
         let shared_pixels = |wide: &[u8]| {
-            wide.chunks_exact(1680)
+            wide.as_chunks::<1680>()
+                .0
+                .iter()
                 .flat_map(|row| row[..1264].iter().copied())
                 .collect::<Vec<_>>()
         };
@@ -666,11 +668,9 @@ mod tests {
         assert_eq!(portrait, shared_pixels(&landscape));
         assert_ne!(portrait, shared_pixels(&legacy_landscape));
         assert!(portrait[18 * 1264..136 * 1264]
-            .iter()
-            .any(|&pixel| pixel == BLACK));
+            .contains(&BLACK));
         assert!(portrait[163 * 1264..207 * 1264]
-            .iter()
-            .any(|&pixel| pixel == BLACK));
+            .contains(&BLACK));
 
         if let Some(dir) = std::env::var_os("KL_TEST_VIEWPORT_CAPTURE_DIR") {
             let dir = std::path::PathBuf::from(dir);

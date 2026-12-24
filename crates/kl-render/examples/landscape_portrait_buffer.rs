@@ -185,7 +185,9 @@ fn apply_native_region(
 fn visible_frame(memory: &[u8], y_offset: usize) -> Vec<u8> {
     let start = y_offset * PITCH;
     memory[start..start + HEIGHT * PITCH]
-        .chunks_exact(PITCH)
+        .as_chunks::<PITCH>()
+        .0
+        .iter()
         .flat_map(|row| row[..WIDTH].iter().copied())
         .collect()
 }
@@ -291,7 +293,9 @@ fn exercise(transform: Transform, page: &[u8], fonts: &[String], out: &Path, lab
         .iter()
         .all(|&byte| byte == PAD));
     assert!(memory[y_offset * PITCH..(y_offset + HEIGHT) * PITCH]
-        .chunks_exact(PITCH)
+        .as_chunks::<PITCH>()
+        .0
+        .iter()
         .all(|row| row[WIDTH..].iter().all(|&byte| byte == PAD)));
 
     write_png(
