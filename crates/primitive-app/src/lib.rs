@@ -445,6 +445,8 @@ fn follow_redraw_signal(events: mpsc::Sender<Event>) {
 
 enum Event {
     Input(Input, Option<f32>),
+    /// A two-finger gesture from the touch reader.
+    MultiTouch(MultiTouch),
     ViewportInput(input::viewport::ViewportEvent, Option<u64>),
     Pan(TouchPan),
     LegacyPan(u64, TouchPan),
@@ -591,14 +593,22 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                     let event = match event {
                         ContactEvent::Gesture(input, x) => Event::Input(input, Some(x)),
                         ContactEvent::Pan(pan) => Event::LegacyPan(generation, pan),
+                        ContactEvent::Multi(gesture) => Event::MultiTouch(gesture),
                     };
                     let _ = events.send(event);
                 });
             } else {
-                input::touch_loop_with_origin(path, |input, start_x| {
-                    let origin = matches!(input, Input::Swipe { .. }).then_some(start_x);
-                    let _ = events.send(Event::Input(input, origin));
-                });
+                let gestures = events.clone();
+                input::touch_loop_with_multi(
+                    path,
+                    |input, start_x| {
+                        let origin = matches!(input, Input::Swipe { .. }).then_some(start_x);
+                        let _ = events.send(Event::Input(input, origin));
+                    },
+                    |gesture| {
+                        let _ = gestures.send(Event::MultiTouch(gesture));
+                    },
+                );
             }
         });
     }
@@ -787,6 +797,7 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                     change
                 }
             }
+            Ok(Event::MultiTouch(gesture)) if lifecycle.is_awake() && !usb_drive => app.multi_touch(gesture),
             // Only a wake-up: the request was taken above.
             Ok(Event::Redraw) => Change::None,
             Ok(Event::Turn(rotation)) if settings.auto_rotation => {

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use kl_core::Input;
+pub use kl_core::{Input, MultiTouch};
 use pan::{PanPhase, TouchPan};
 use primitive_device::{log, profile};
 use viewport::{NativeTouch, TouchPhase};
@@ -32,6 +32,11 @@ const SYN_REPORT: u16 = 0x00;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
+const ABS_MT_SLOT: u16 = 0x2f;
+/// Contacts the reader keeps apart (multi-touch protocol B slots); more are ignored.
+const SLOTS: usize = 10;
+/// How far (native pixels) two fingers must move together or apart to count as a pinch or a spread.
+const PINCH_DISTANCE: f32 = 80.0;
 const KEY_PAGEUP: u16 = profile::ACTIVE.page_back_key;
 const KEY_PAGEDOWN: u16 = profile::ACTIVE.page_forward_key;
 const HOLD_START: Duration = Duration::from_millis(800);
@@ -95,7 +100,13 @@ pub fn find(name_hint: &str) -> Option<String> {
 fn abs_range(file: &File, code: u16) -> Option<AbsInfo> {
     let mut info = AbsInfo::default();
     // SAFETY: AbsInfo is plain data of the size encoded in the request.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), eviocgabs(code) as _, &mut info as *mut AbsInfo) };
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            eviocgabs(code) as _,
+            &mut info as *mut AbsInfo,
+        )
+    };
     (rc == 0).then_some(info)
 }
 
@@ -153,7 +164,11 @@ pub fn gesture(start: (f32, f32), end: (f32, f32), held: Duration) -> Input {
     } else if still {
         Input::LongTap(start.0, start.1)
     } else {
-        Input::Swipe { dx, dy, start_y: start.1 }
+        Input::Swipe {
+            dx,
+            dy,
+            start_y: start.1,
+        }
     }
 }
 
@@ -193,16 +208,152 @@ pub fn touch_loop(path: String, mut report: impl FnMut(Input)) {
 }
 
 /// Report completed gestures together with their horizontal start in screen coordinates.
-pub fn touch_loop_with_origin(path: String, mut report: impl FnMut(Input, f32)) {
-    read_touches(
+pub fn touch_loop_with_origin(path: String, report: impl FnMut(Input, f32)) {
+    touch_loop_with_multi(path, report, |_| {});
+}
+
+/// Like [`touch_loop_with_origin`], and also report two-finger gestures (a pinch or a spread).
+/// A contact that became a two-finger gesture reports nothing as a one-finger gesture.
+pub fn touch_loop_with_multi(
+    path: String,
+    mut report: impl FnMut(Input, f32),
+    mut multi: impl FnMut(MultiTouch),
+) {
+    read_touch_stream(
         path,
         || (),
         || TURN.load(Ordering::Relaxed),
-        |touch, (), turn| {
-            let (input, origin) = touch.reduce(|(x, y)| turn_point(turn, x, y));
-            report(input, origin.0);
+        false,
+        |event, (), turn| match event {
+            NativeContact::Gesture(touch) => {
+                let (input, origin) = touch.reduce(|(x, y)| turn_point(turn, x, y));
+                report(input, origin.0);
+            }
+            NativeContact::Multi(gesture) => multi(gesture),
+            NativeContact::Pan(_) => {}
         },
     );
+}
+
+#[derive(Clone, Copy, Default)]
+struct Finger {
+    down: bool,
+    raw: (i32, i32),
+}
+
+/// What one evdev event means for the one-finger reader.
+#[derive(Debug, PartialEq)]
+enum FingerEvent {
+    /// The first finger touched.
+    Press,
+    /// The only finger lifted.
+    Release,
+    /// A report frame for the one finger, at this raw point.
+    Sample((i32, i32)),
+    /// The last of two or more fingers lifted: the gesture, if it was one.
+    Multi(Option<MultiTouch>),
+    Nothing,
+}
+
+/// Keeps the contacts of a multi-touch panel apart (protocol B slots). One finger is passed on as
+/// before; a second finger turns the contact into a two-finger gesture, classified when the last
+/// finger lifts. A panel without slots reports everything in slot 0, as one finger.
+#[derive(Default)]
+struct Fingers {
+    slot: usize,
+    fingers: [Finger; SLOTS],
+    primary: Option<usize>,
+    /// Two fingers down: the distance between them when both were first seen, and the latest.
+    two: Option<(Option<f32>, f32)>,
+}
+
+impl Fingers {
+    fn two_down(&self) -> bool {
+        self.two.is_some()
+    }
+
+    fn event(
+        &mut self,
+        kind: u16,
+        code: u16,
+        value: i32,
+        to_px: impl Fn((i32, i32)) -> (f32, f32),
+    ) -> FingerEvent {
+        match (kind, code) {
+            (EV_ABS, ABS_MT_SLOT) => {
+                self.slot = usize::try_from(value).unwrap_or(0).min(SLOTS - 1);
+                FingerEvent::Nothing
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) if value >= 0 => {
+                self.fingers[self.slot].down = true;
+                if self.two.is_some() {
+                    return FingerEvent::Nothing;
+                }
+                match self.primary {
+                    Some(primary) if primary != self.slot => {
+                        self.two = Some((None, 0.0));
+                        FingerEvent::Nothing
+                    }
+                    _ => {
+                        self.primary = Some(self.slot);
+                        FingerEvent::Press
+                    }
+                }
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                self.fingers[self.slot].down = false;
+                if let Some((start, last)) = self.two {
+                    if self.fingers.iter().any(|f| f.down) {
+                        return FingerEvent::Nothing;
+                    }
+                    self.two = None;
+                    self.primary = None;
+                    let gesture = start.and_then(|start| {
+                        let change = last - start;
+                        if change >= PINCH_DISTANCE {
+                            Some(MultiTouch::Spread)
+                        } else if change <= -PINCH_DISTANCE {
+                            Some(MultiTouch::Pinch)
+                        } else {
+                            None
+                        }
+                    });
+                    return FingerEvent::Multi(gesture);
+                }
+                if self.primary == Some(self.slot) {
+                    self.primary = None;
+                    FingerEvent::Release
+                } else {
+                    FingerEvent::Nothing
+                }
+            }
+            (EV_ABS, ABS_MT_POSITION_X) => {
+                self.fingers[self.slot].raw.0 = value;
+                FingerEvent::Nothing
+            }
+            (EV_ABS, ABS_MT_POSITION_Y) => {
+                self.fingers[self.slot].raw.1 = value;
+                FingerEvent::Nothing
+            }
+            (EV_SYN, SYN_REPORT) => {
+                if let Some((start, last)) = self.two.as_mut() {
+                    let mut down = self.fingers.iter().filter(|f| f.down);
+                    if let (Some(a), Some(b)) = (down.next(), down.next()) {
+                        let (a, b) = (to_px(a.raw), to_px(b.raw));
+                        let distance = (a.0 - b.0).hypot(a.1 - b.1);
+                        start.get_or_insert(distance);
+                        *last = distance;
+                    }
+                    return FingerEvent::Nothing;
+                }
+                match self.primary {
+                    Some(primary) => FingerEvent::Sample(self.fingers[primary].raw),
+                    None => FingerEvent::Nothing,
+                }
+            }
+            _ => FingerEvent::Nothing,
+        }
+    }
 }
 
 struct Contact<Generation> {
@@ -220,6 +371,7 @@ struct Contact<Generation> {
 enum NativeContact {
     Gesture(NativeTouch),
     Pan(TouchPan),
+    Multi(MultiTouch),
 }
 
 impl<Generation: Copy> Contact<Generation> {
@@ -392,11 +544,13 @@ fn read_touch_stream<Generation: Copy>(
         xi.minimum, xi.maximum, yi.minimum, yi.maximum
     ));
     TOUCH_FD.store(file.as_raw_fd(), Ordering::Relaxed);
-    let (mut raw_x, mut raw_y) = (0i32, 0i32);
+    let mut fingers = Fingers::default();
     let mut contact: Option<Contact<Generation>> = None;
+    let to_px = |(x, y): (i32, i32)| (scale(x, &xi, NATIVE_W), scale(y, &yi, NATIVE_H));
     loop {
         let timeout = contact
             .as_ref()
+            .filter(|_| !fingers.two_down())
             .and_then(|touch| touch.timeout(Instant::now()));
         let ready = match wait_for_event(&file, timeout) {
             Ok(ready) => ready,
@@ -413,8 +567,8 @@ fn read_touch_stream<Generation: Copy>(
         let Some(ev) = read_event(&mut file) else {
             return log("touch read failed");
         };
-        match (ev.kind, ev.code) {
-            (EV_ABS, ABS_MT_TRACKING_ID) if ev.value >= 0 => {
+        match fingers.event(ev.kind, ev.code, ev.value, to_px) {
+            FingerEvent::Press => {
                 let now = Instant::now();
                 if let Some((pan, generation, turn)) = contact.as_ref().and_then(|previous| {
                     let (pan, turn) = previous.pan_event(now, PanPhase::Cancel)?;
@@ -426,7 +580,7 @@ fn read_touch_stream<Generation: Copy>(
                 touch.stream_pan = stream_pan;
                 contact = Some(touch);
             }
-            (EV_ABS, ABS_MT_TRACKING_ID) => {
+            FingerEvent::Release => {
                 if let Some(touch) = contact.take() {
                     let now = Instant::now();
                     if let Some((pan, turn)) = touch.pan_event(now, PanPhase::Release) {
@@ -438,11 +592,22 @@ fn read_touch_stream<Generation: Copy>(
                     }
                 }
             }
-            (EV_ABS, ABS_MT_POSITION_X) => raw_x = ev.value,
-            (EV_ABS, ABS_MT_POSITION_Y) => raw_y = ev.value,
-            (EV_SYN, SYN_REPORT) => {
+            FingerEvent::Multi(gesture) => {
+                // The first finger's contact ends without a one-finger gesture.
+                if let Some(touch) = contact.take() {
+                    let now = Instant::now();
+                    let turn = touch.first.map_or(0, |(_, turn)| turn);
+                    if let Some((pan, turn)) = touch.pan_event(now, PanPhase::Cancel) {
+                        report(NativeContact::Pan(pan), touch.generation, turn);
+                    }
+                    if let Some(gesture) = gesture {
+                        report(NativeContact::Multi(gesture), touch.generation, turn);
+                    }
+                }
+            }
+            FingerEvent::Sample(raw) => {
                 if let Some(touch) = contact.as_mut() {
-                    let point = (scale(raw_x, &xi, NATIVE_W), scale(raw_y, &yi, NATIVE_H));
+                    let point = to_px(raw);
                     let now = Instant::now();
                     touch.sample(
                         point,
@@ -457,7 +622,7 @@ fn read_touch_stream<Generation: Copy>(
                     }
                 }
             }
-            _ => {}
+            FingerEvent::Nothing => {}
         }
     }
 }
@@ -517,7 +682,9 @@ fn read_buttons_with_clock(path: String, timed: bool, mut report: impl FnMut(u16
             continue;
         }
         if matches!(ev.code, KEY_PAGEUP | KEY_PAGEDOWN) {
-            let time = monotonic.then(|| monotonic_micros(ev.tv_sec.into(), ev.tv_usec.into())).flatten();
+            let time = monotonic
+                .then(|| monotonic_micros(ev.tv_sec.into(), ev.tv_usec.into()))
+                .flatten();
             if monotonic && time.is_none() {
                 continue;
             }
@@ -538,7 +705,10 @@ fn monotonic_micros(seconds: i64, micros: i64) -> Option<u64> {
     if !(0..1_000_000).contains(&micros) {
         return None;
     }
-    u64::try_from(seconds).ok()?.checked_mul(1_000_000)?.checked_add(micros as u64)
+    u64::try_from(seconds)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(micros as u64)
 }
 
 #[cfg(test)]
@@ -572,9 +742,22 @@ mod tests {
     #[test]
     fn gestures_by_distance_and_time() {
         let short = Duration::from_millis(100);
-        assert_eq!(gesture((10.0, 10.0), (20.0, 15.0), short), Input::Tap(10.0, 10.0));
-        assert_eq!(gesture((10.0, 10.0), (20.0, 15.0), Duration::from_secs(1)), Input::LongTap(10.0, 10.0));
-        assert_eq!(gesture((500.0, 10.0), (100.0, 30.0), short), Input::Swipe { dx: -400.0, dy: 20.0, start_y: 10.0 });
+        assert_eq!(
+            gesture((10.0, 10.0), (20.0, 15.0), short),
+            Input::Tap(10.0, 10.0)
+        );
+        assert_eq!(
+            gesture((10.0, 10.0), (20.0, 15.0), Duration::from_secs(1)),
+            Input::LongTap(10.0, 10.0)
+        );
+        assert_eq!(
+            gesture((500.0, 10.0), (100.0, 30.0), short),
+            Input::Swipe {
+                dx: -400.0,
+                dy: 20.0,
+                start_y: 10.0
+            }
+        );
     }
 
     #[test]
@@ -604,6 +787,126 @@ mod tests {
                 },
                 (start_x, start_y)
             )]
+        );
+    }
+
+    /// Feed evdev events (`kind`, `code`, `value`) to a slot tracker; raw values are pixels here.
+    fn feed(fingers: &mut Fingers, events: &[(u16, u16, i32)]) -> Vec<FingerEvent> {
+        events
+            .iter()
+            .map(|&(kind, code, value)| {
+                fingers.event(kind, code, value, |(x, y)| (x as f32, y as f32))
+            })
+            .filter(|e| *e != FingerEvent::Nothing)
+            .collect()
+    }
+
+    fn down(slot: i32, id: i32, x: i32, y: i32) -> [(u16, u16, i32); 5] {
+        [
+            (EV_ABS, ABS_MT_SLOT, slot),
+            (EV_ABS, ABS_MT_TRACKING_ID, id),
+            (EV_ABS, ABS_MT_POSITION_X, x),
+            (EV_ABS, ABS_MT_POSITION_Y, y),
+            (EV_SYN, SYN_REPORT, 0),
+        ]
+    }
+
+    fn moved(slot: i32, x: i32, y: i32) -> [(u16, u16, i32); 4] {
+        [
+            (EV_ABS, ABS_MT_SLOT, slot),
+            (EV_ABS, ABS_MT_POSITION_X, x),
+            (EV_ABS, ABS_MT_POSITION_Y, y),
+            (EV_SYN, SYN_REPORT, 0),
+        ]
+    }
+
+    fn up(slot: i32) -> [(u16, u16, i32); 3] {
+        [
+            (EV_ABS, ABS_MT_SLOT, slot),
+            (EV_ABS, ABS_MT_TRACKING_ID, -1),
+            (EV_SYN, SYN_REPORT, 0),
+        ]
+    }
+
+    #[test]
+    fn one_finger_is_passed_on_as_before_with_or_without_slots() {
+        let mut fingers = Fingers::default();
+        let mut events = feed(&mut fingers, &down(0, 7, 100, 200));
+        events.extend(feed(&mut fingers, &moved(0, 110, 200)));
+        events.extend(feed(&mut fingers, &up(0)));
+        assert_eq!(
+            events,
+            [
+                FingerEvent::Press,
+                FingerEvent::Sample((100, 200)),
+                FingerEvent::Sample((110, 200)),
+                FingerEvent::Release
+            ]
+        );
+        // a panel without slots
+        let mut fingers = Fingers::default();
+        let plain = [
+            (EV_ABS, ABS_MT_TRACKING_ID, 3),
+            (EV_ABS, ABS_MT_POSITION_X, 5),
+            (EV_ABS, ABS_MT_POSITION_Y, 6),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_ABS, ABS_MT_TRACKING_ID, -1),
+            (EV_SYN, SYN_REPORT, 0),
+        ];
+        assert_eq!(
+            feed(&mut fingers, &plain),
+            [
+                FingerEvent::Press,
+                FingerEvent::Sample((5, 6)),
+                FingerEvent::Release
+            ]
+        );
+    }
+
+    #[test]
+    fn two_fingers_apart_spread_and_together_pinch() {
+        for (end, gesture) in [
+            ((100, 900), Some(MultiTouch::Spread)),
+            ((500, 640), Some(MultiTouch::Pinch)),
+            ((400, 700), None),
+        ] {
+            let mut fingers = Fingers::default();
+            let mut events = feed(&mut fingers, &down(0, 1, 400, 600));
+            events.extend(feed(&mut fingers, &down(1, 2, 600, 800)));
+            events.extend(feed(&mut fingers, &moved(0, end.0, end.1)));
+            events.extend(feed(&mut fingers, &up(1)));
+            events.extend(feed(&mut fingers, &up(0)));
+            assert_eq!(
+                events,
+                [
+                    FingerEvent::Press,
+                    FingerEvent::Sample((400, 600)),
+                    FingerEvent::Multi(gesture)
+                ],
+                "{end:?}"
+            );
+            // the next touch is one finger again
+            assert_eq!(
+                feed(&mut fingers, &down(1, 3, 10, 10))[0],
+                FingerEvent::Press
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_finger_lifting_first_still_ends_as_one_gesture() {
+        let mut fingers = Fingers::default();
+        feed(&mut fingers, &down(0, 1, 500, 800));
+        feed(&mut fingers, &down(1, 2, 560, 860));
+        feed(&mut fingers, &moved(1, 900, 1200));
+        assert!(
+            feed(&mut fingers, &up(0)).is_empty(),
+            "one finger is still down"
+        );
+        assert!(fingers.two_down());
+        assert_eq!(
+            feed(&mut fingers, &up(1)),
+            [FingerEvent::Multi(Some(MultiTouch::Spread))]
         );
     }
 
