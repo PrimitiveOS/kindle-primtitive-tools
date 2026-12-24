@@ -1,6 +1,10 @@
 //! Touch and page-button readers (evdev), adapted from Primitive Browser 0.2.12
 //! (`crates/kb-kindle/src/main.rs`). Each runs on its own thread and sends gestures in screen
-//! coordinates, already turned for the launcher's rotation.
+//! coordinates, already turned for the launcher's rotation. Viewport-aware callers can
+//! opt into native coordinates and generation-tagged events.
+
+pub mod pan;
+pub mod viewport;
 
 use std::{
     fs::{self, File},
@@ -11,7 +15,9 @@ use std::{
 };
 
 pub use kl_core::Input;
+use pan::{PanPhase, TouchPan};
 use primitive_device::{log, profile};
+use viewport::{NativeTouch, TouchPhase};
 
 /// The turn the launcher draws in: 0 upright, 2 upside down. Touch and buttons follow it.
 pub static TURN: AtomicU32 = AtomicU32::new(0);
@@ -31,6 +37,7 @@ const KEY_PAGEDOWN: u16 = profile::ACTIVE.page_forward_key;
 const HOLD_START: Duration = Duration::from_millis(800);
 const HOLD_PAN_INTERVAL: Duration = Duration::from_millis(200);
 const HOLD_PAN_MIN_DISTANCE: f32 = 6.0;
+const PAN_START_DISTANCE: f32 = 40.0;
 
 /// Turn a point from the panel's native (upright) frame into the screen's frame.
 pub fn turn_point(turn: u32, x: f32, y: f32) -> (f32, f32) {
@@ -140,7 +147,7 @@ fn is_hold_threshold_reached(duration: Duration) -> bool {
 /// The gesture for a finished touch: from its start and end points and how long it was held.
 pub fn gesture(start: (f32, f32), end: (f32, f32), held: Duration) -> Input {
     let (dx, dy) = (end.0 - start.0, end.1 - start.1);
-    let still = dx.abs() < 40.0 && dy.abs() < 40.0;
+    let still = dx.abs() < PAN_START_DISTANCE && dy.abs() < PAN_START_DISTANCE;
     if still && held < Duration::from_millis(800) {
         Input::Tap(start.0, start.1)
     } else if still {
@@ -151,7 +158,11 @@ pub fn gesture(start: (f32, f32), end: (f32, f32), held: Duration) -> Input {
 }
 
 fn page_button(code: u16, turn: u32) -> Option<Input> {
-    match (code, turn == 2) {
+    page_button_for(code, turn == 2)
+}
+
+fn page_button_for(code: u16, swapped: bool) -> Option<Input> {
+    match (code, swapped) {
         (KEY_PAGEDOWN, false) | (KEY_PAGEUP, true) => Some(Input::PageForward),
         (KEY_PAGEUP, false) | (KEY_PAGEDOWN, true) => Some(Input::PageBack),
         _ => None,
@@ -183,38 +194,219 @@ pub fn touch_loop(path: String, mut report: impl FnMut(Input)) {
 
 /// Report completed gestures together with their horizontal start in screen coordinates.
 pub fn touch_loop_with_origin(path: String, mut report: impl FnMut(Input, f32)) {
+    read_touches(
+        path,
+        || (),
+        || TURN.load(Ordering::Relaxed),
+        |touch, (), turn| {
+            let (input, origin) = touch.reduce(|(x, y)| turn_point(turn, x, y));
+            report(input, origin.0);
+        },
+    );
+}
+
+struct Contact<Generation> {
+    generation: Generation,
+    pressed_at: Instant,
+    first: Option<((f32, f32), u32)>,
+    last: (f32, f32),
+    hold_started: bool,
+    last_pan: (f32, f32),
+    last_pan_at: Instant,
+    stream_pan: bool,
+    pan_started_at: Option<Instant>,
+}
+
+enum NativeContact {
+    Gesture(NativeTouch),
+    Pan(TouchPan),
+}
+
+impl<Generation: Copy> Contact<Generation> {
+    fn new(pressed_at: Instant, generation: Generation) -> Self {
+        Self {
+            generation,
+            pressed_at,
+            first: None,
+            last: (0.0, 0.0),
+            hold_started: false,
+            last_pan: (0.0, 0.0),
+            last_pan_at: pressed_at,
+            stream_pan: false,
+            pan_started_at: None,
+        }
+    }
+
+    fn timeout(&self, now: Instant) -> Option<Duration> {
+        (self.first.is_some() && !self.hold_started && self.pan_started_at.is_none())
+            .then(|| HOLD_START.saturating_sub(now.duration_since(self.pressed_at)))
+    }
+
+    fn emit(&self, phase: TouchPhase, report: &mut impl FnMut(NativeTouch, Generation, u32)) {
+        if let Some((start, turn)) = self.first {
+            let touch = NativeTouch {
+                start,
+                end: self.last,
+                phase,
+            };
+            report(touch, self.generation, turn);
+        }
+    }
+
+    fn last_in_legacy_view(&self) -> (f32, f32) {
+        let turn = self.first.map_or(0, |(_, turn)| turn);
+        turn_point(turn, self.last.0, self.last.1)
+    }
+
+    fn moved_since_last_pan(&self, distance: f32) -> bool {
+        let (x, y) = self.last_in_legacy_view();
+        (x - self.last_pan.0).abs() >= distance || (y - self.last_pan.1).abs() >= distance
+    }
+
+    fn idle(&mut self, now: Instant, report: &mut impl FnMut(NativeTouch, Generation, u32)) {
+        if !self.hold_started && self.first.is_some() && self.pan_started_at.is_none() {
+            self.emit(TouchPhase::HoldStart, report);
+            self.hold_started = true;
+            self.last_pan = self.last_in_legacy_view();
+            self.last_pan_at = now;
+        }
+    }
+
+    fn sample(
+        &mut self,
+        point: (f32, f32),
+        now: Instant,
+        first_turn: impl FnOnce() -> u32,
+        report: &mut impl FnMut(NativeTouch, Generation, u32),
+    ) {
+        self.last = point;
+        if self.first.is_none() {
+            self.first = Some((point, first_turn()));
+        } else if self.hold_started
+            && self.moved_since_last_pan(HOLD_PAN_MIN_DISTANCE)
+            && now.duration_since(self.last_pan_at) >= HOLD_PAN_INTERVAL
+        {
+            self.emit(TouchPhase::HoldPan, report);
+            self.last_pan = self.last_in_legacy_view();
+            self.last_pan_at = now;
+        }
+    }
+
+    fn pan_event(&self, now: Instant, phase: PanPhase) -> Option<(TouchPan, u32)> {
+        let (start, turn) = self.first?;
+        Some((
+            TouchPan {
+                start,
+                end: self.last,
+                elapsed: now.duration_since(self.pan_started_at?),
+                phase,
+            },
+            turn,
+        ))
+    }
+
+    fn sample_pan(&mut self, now: Instant) -> Option<(TouchPan, u32)> {
+        if !self.stream_pan || self.hold_started {
+            return None;
+        }
+        if self.pan_started_at.is_none() {
+            let (start, _) = self.first?;
+            if now.duration_since(self.pressed_at) >= HOLD_START
+                || (self.last.0 - start.0)
+                    .abs()
+                    .max((self.last.1 - start.1).abs())
+                    < PAN_START_DISTANCE
+            {
+                return None;
+            }
+            self.pan_started_at = Some(now);
+        } else if !self.moved_since_last_pan(HOLD_PAN_MIN_DISTANCE)
+            || now.duration_since(self.last_pan_at) < HOLD_PAN_INTERVAL
+        {
+            return None;
+        }
+        self.last_pan = self.last_in_legacy_view();
+        self.last_pan_at = now;
+        self.pan_event(now, PanPhase::Move)
+    }
+
+    fn finish(self, now: Instant, report: &mut impl FnMut(NativeTouch, Generation, u32)) {
+        let held = now.duration_since(self.pressed_at);
+        if self.hold_started || is_hold_threshold_reached(held) {
+            if !self.hold_started {
+                self.emit(TouchPhase::HoldStart, report);
+            }
+            if self.moved_since_last_pan(1.0) {
+                self.emit(TouchPhase::HoldPan, report);
+            }
+            self.emit(
+                TouchPhase::HoldRelease {
+                    held_ms: held_milliseconds(held),
+                },
+                report,
+            );
+        } else {
+            self.emit(TouchPhase::Finished(held), report);
+        }
+    }
+}
+
+fn read_touches<Generation: Copy>(
+    path: String,
+    on_press: impl FnMut() -> Generation,
+    first_turn: impl FnMut() -> u32,
+    mut report: impl FnMut(NativeTouch, Generation, u32),
+) {
+    read_touch_stream(
+        path,
+        on_press,
+        first_turn,
+        false,
+        |event, generation, turn| {
+            if let NativeContact::Gesture(touch) = event {
+                report(touch, generation, turn);
+            }
+        },
+    );
+}
+
+fn read_touch_stream<Generation: Copy>(
+    path: String,
+    mut on_press: impl FnMut() -> Generation,
+    mut first_turn: impl FnMut() -> u32,
+    stream_pan: bool,
+    mut report: impl FnMut(NativeContact, Generation, u32),
+) {
     let mut file = match File::open(&path) {
         Ok(f) => f,
         Err(e) => return log(&format!("cannot open {path}: {e}")),
     };
-    let (Some(xi), Some(yi)) = (abs_range(&file, ABS_MT_POSITION_X), abs_range(&file, ABS_MT_POSITION_Y)) else {
+    let (Some(xi), Some(yi)) = (
+        abs_range(&file, ABS_MT_POSITION_X),
+        abs_range(&file, ABS_MT_POSITION_Y),
+    ) else {
         return log("touch ranges unavailable");
     };
-    log(&format!("touch {path}: x {}..{} y {}..{}", xi.minimum, xi.maximum, yi.minimum, yi.maximum));
+    log(&format!(
+        "touch {path}: x {}..{} y {}..{}",
+        xi.minimum, xi.maximum, yi.minimum, yi.maximum
+    ));
     TOUCH_FD.store(file.as_raw_fd(), Ordering::Relaxed);
     let (mut raw_x, mut raw_y) = (0i32, 0i32);
-    let mut active = false;
-    let mut start: Option<((f32, f32), u32)> = None;
-    let mut last = (0.0f32, 0.0f32);
-    let mut down_at = Instant::now();
-    let mut hold_started = false;
-    let mut last_pan = (0.0f32, 0.0f32);
-    let mut last_pan_at = down_at;
+    let mut contact: Option<Contact<Generation>> = None;
     loop {
-        let timeout = (active && start.is_some() && !hold_started)
-            .then(|| HOLD_START.saturating_sub(down_at.elapsed()));
+        let timeout = contact
+            .as_ref()
+            .and_then(|touch| touch.timeout(Instant::now()));
         let ready = match wait_for_event(&file, timeout) {
             Ok(ready) => ready,
             Err(error) => return log(&format!("touch poll failed: {error}")),
         };
         if !ready {
-            if active && !hold_started {
-                if let Some((point, _)) = start {
-                    report(Input::HoldStart(point.0, point.1), point.0);
-                    hold_started = true;
-                    last_pan = last;
-                    last_pan_at = Instant::now();
-                }
+            if let Some(touch) = contact.as_mut() {
+                touch.idle(Instant::now(), &mut |touch, generation, turn| {
+                    report(NativeContact::Gesture(touch), generation, turn);
+                });
             }
             continue;
         }
@@ -222,63 +414,47 @@ pub fn touch_loop_with_origin(path: String, mut report: impl FnMut(Input, f32)) 
             return log("touch read failed");
         };
         match (ev.kind, ev.code) {
+            (EV_ABS, ABS_MT_TRACKING_ID) if ev.value >= 0 => {
+                let now = Instant::now();
+                if let Some((pan, generation, turn)) = contact.as_ref().and_then(|previous| {
+                    let (pan, turn) = previous.pan_event(now, PanPhase::Cancel)?;
+                    Some((pan, previous.generation, turn))
+                }) {
+                    report(NativeContact::Pan(pan), generation, turn);
+                }
+                let mut touch = Contact::new(now, on_press());
+                touch.stream_pan = stream_pan;
+                contact = Some(touch);
+            }
             (EV_ABS, ABS_MT_TRACKING_ID) => {
-                if ev.value >= 0 {
-                    active = true;
-                    start = None;
-                    down_at = Instant::now();
-                    hold_started = false;
-                    last_pan = (0.0, 0.0);
-                    last_pan_at = down_at;
-                } else if active {
-                    active = false;
-                    if let Some((point, _)) = start {
-                        let held = down_at.elapsed();
-                        if hold_started || is_hold_threshold_reached(held) {
-                            if !hold_started {
-                                report(Input::HoldStart(point.0, point.1), point.0);
-                                hold_started = true;
-                            }
-                            if (last.0 - last_pan.0).abs() >= 1.0
-                                || (last.1 - last_pan.1).abs() >= 1.0
-                            {
-                                report(Input::HoldPan(last.0, last.1), point.0);
-                            }
-                            report(
-                                Input::HoldRelease {
-                                    start_x: point.0,
-                                    start_y: point.1,
-                                    x: last.0,
-                                    y: last.1,
-                                    held_ms: held_milliseconds(held),
-                                },
-                                point.0,
-                            );
-                        } else {
-                            report(gesture(point, last, held), point.0);
-                        }
+                if let Some(touch) = contact.take() {
+                    let now = Instant::now();
+                    if let Some((pan, turn)) = touch.pan_event(now, PanPhase::Release) {
+                        report(NativeContact::Pan(pan), touch.generation, turn);
+                    } else {
+                        touch.finish(now, &mut |touch, generation, turn| {
+                            report(NativeContact::Gesture(touch), generation, turn);
+                        });
                     }
                 }
             }
             (EV_ABS, ABS_MT_POSITION_X) => raw_x = ev.value,
             (EV_ABS, ABS_MT_POSITION_Y) => raw_y = ev.value,
-            (EV_SYN, SYN_REPORT) if active => {
-                // Use a single orientation for the gesture if the device turns mid-touch.
-                let turn = start.map_or_else(|| TURN.load(Ordering::Relaxed), |(_, turn)| turn);
-                last = turn_point(turn, scale(raw_x, &xi, NATIVE_W), scale(raw_y, &yi, NATIVE_H));
-                if start.is_none() {
-                    start = Some((last, turn));
-                } else if hold_started
-                    && ((last.0 - last_pan.0).abs() >= HOLD_PAN_MIN_DISTANCE
-                        || (last.1 - last_pan.1).abs() >= HOLD_PAN_MIN_DISTANCE)
-                    && last_pan_at.elapsed() >= HOLD_PAN_INTERVAL
-                {
-                    report(
-                        Input::HoldPan(last.0, last.1),
-                        start.map_or(last.0, |(point, _)| point.0),
+            (EV_SYN, SYN_REPORT) => {
+                if let Some(touch) = contact.as_mut() {
+                    let point = (scale(raw_x, &xi, NATIVE_W), scale(raw_y, &yi, NATIVE_H));
+                    let now = Instant::now();
+                    touch.sample(
+                        point,
+                        now,
+                        &mut first_turn,
+                        &mut |touch, generation, turn| {
+                            report(NativeContact::Gesture(touch), generation, turn);
+                        },
                     );
-                    last_pan = last;
-                    last_pan_at = Instant::now();
+                    if let Some((pan, turn)) = touch.sample_pan(now) {
+                        report(NativeContact::Pan(pan), touch.generation, turn);
+                    }
                 }
             }
             _ => {}
@@ -312,11 +488,27 @@ pub fn button_loop_keys(path: String, mut report: impl FnMut(Input), mut key: im
 }
 
 pub fn button_loop(path: String, mut report: impl FnMut(Input)) {
+    read_buttons(path, |code| {
+        if let Some(input) = page_button(code, TURN.load(Ordering::Relaxed)) {
+            report(input);
+        }
+    });
+}
+
+fn read_buttons(path: String, mut report: impl FnMut(u16)) {
+    read_buttons_with_clock(path, false, |code, _| report(code));
+}
+
+fn read_buttons_with_clock(path: String, timed: bool, mut report: impl FnMut(u16, Option<u64>)) {
     let mut file = match File::open(&path) {
         Ok(f) => f,
         Err(e) => return log(&format!("cannot open {path}: {e}")),
     };
     log(&format!("buttons {path}"));
+    let monotonic = timed && use_monotonic_events(&file);
+    if timed && !monotonic {
+        log("page key timestamps are unavailable; Launcher overlay key filtering is disabled");
+    }
     loop {
         let Some(ev) = read_event(&mut file) else {
             return log("button read failed");
@@ -324,15 +516,43 @@ pub fn button_loop(path: String, mut report: impl FnMut(Input)) {
         if ev.kind != EV_KEY || ev.value != 1 {
             continue;
         }
-        if let Some(input) = page_button(ev.code, TURN.load(Ordering::Relaxed)) {
-            report(input);
+        if matches!(ev.code, KEY_PAGEUP | KEY_PAGEDOWN) {
+            let time = monotonic.then(|| monotonic_micros(ev.tv_sec.into(), ev.tv_usec.into())).flatten();
+            if monotonic && time.is_none() {
+                continue;
+            }
+            report(ev.code, time);
         }
     }
+}
+
+fn use_monotonic_events(file: &File) -> bool {
+    // _IOW('E', 0xa0, int) selects the clock for only this evdev descriptor.
+    const EVIOCSCLOCKID: u32 = 0x4004_45a0;
+    let clock = libc::CLOCK_MONOTONIC;
+    // SAFETY: the kernel reads one initialized c_int from a live pointer.
+    unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSCLOCKID as _, &clock) == 0 }
+}
+
+fn monotonic_micros(seconds: i64, micros: i64) -> Option<u64> {
+    if !(0..1_000_000).contains(&micros) {
+        return None;
+    }
+    u64::try_from(seconds).ok()?.checked_mul(1_000_000)?.checked_add(micros as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evdev_monotonic_microseconds_include_only_valid_timevals() {
+        assert_eq!(monotonic_micros(24, 123), Some(24_000_123));
+        assert_eq!(monotonic_micros(-1, 123), None);
+        assert_eq!(monotonic_micros(3, -1), None);
+        assert_eq!(monotonic_micros(3, 1_000_000), None);
+        assert_eq!(monotonic_micros(i64::MAX, 1), None);
+    }
 
     #[test]
     fn upside_down_turns_touches() {
@@ -358,6 +578,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_touch_latches_its_turn_at_the_first_sample_and_keeps_horizontal_origin() {
+        let pressed = Instant::now();
+        let mut touch = Contact::new(pressed, ());
+        let mut events = Vec::new();
+        let mut report = |native: NativeTouch, (), turn| {
+            events.push(native.reduce(|(x, y)| turn_point(turn, x, y)));
+        };
+        touch.sample((10.0, 20.0), pressed, || 2, &mut report);
+        touch.sample(
+            (10.0, 220.0),
+            pressed + Duration::from_millis(200),
+            || 0,
+            &mut report,
+        );
+        touch.finish(pressed + Duration::from_millis(300), &mut report);
+        let (start_x, start_y) = turn_point(2, 10.0, 20.0);
+        assert_eq!(
+            events,
+            [(
+                Input::Swipe {
+                    dx: 0.0,
+                    dy: -200.0,
+                    start_y
+                },
+                (start_x, start_y)
+            )]
+        );
+    }
+
+    #[test]
     fn held_selection_starts_at_the_long_press_threshold() {
         assert!(!is_hold_threshold_reached(Duration::from_millis(799)));
         assert!(is_hold_threshold_reached(Duration::from_millis(800)));
@@ -365,4 +615,56 @@ mod tests {
         assert_eq!(HOLD_PAN_INTERVAL, Duration::from_millis(200));
         assert_eq!(HOLD_PAN_MIN_DISTANCE, 6.0);
     }
+}
+#[test]
+fn live_pan_starts_on_movement_keeps_an_eink_pace_and_releases_after_the_hold_deadline() {
+    let beginning = Instant::now();
+    let at = |milliseconds| beginning + Duration::from_millis(milliseconds);
+    let mut contact = Contact::new(beginning, ());
+    contact.stream_pan = true;
+    let mut reports = Vec::new();
+    let mut report = |touch: NativeTouch, (), _| reports.push(touch.phase);
+    contact.sample((500.0, 600.0), at(0), || 0, &mut report);
+    contact.sample((500.0, 580.0), at(20), || 0, &mut report);
+    assert!(contact.sample_pan(at(20)).is_none());
+    contact.sample((500.0, 550.0), at(40), || 0, &mut report);
+    let (first, _) = contact.sample_pan(at(40)).unwrap();
+    assert_eq!(first.start, (500.0, 600.0));
+    assert_eq!(first.end, (500.0, 550.0));
+    assert_eq!(first.elapsed, Duration::ZERO);
+    assert_eq!(first.phase, PanPhase::Move);
+    assert_eq!(contact.timeout(at(100)), None);
+    contact.sample((500.0, 480.0), at(200), || 0, &mut report);
+    assert!(contact.sample_pan(at(200)).is_none());
+    contact.sample((500.0, 460.0), at(245), || 0, &mut report);
+    assert_eq!(contact.sample_pan(at(245)).unwrap().0.end.1, 460.0);
+    contact.idle(at(900), &mut report);
+    let (release, _) = contact.pan_event(at(950), PanPhase::Release).unwrap();
+    assert_eq!(release.elapsed, Duration::from_millis(910));
+    assert_eq!(release.phase, PanPhase::Release);
+    assert!(reports.is_empty());
+}
+
+#[test]
+fn a_stationary_hold_keeps_selection_events_even_with_live_pan_enabled() {
+    let beginning = Instant::now();
+    let at = |milliseconds| beginning + Duration::from_millis(milliseconds);
+    let mut contact = Contact::new(beginning, ());
+    contact.stream_pan = true;
+    let mut reports = Vec::new();
+    let mut report = |touch: NativeTouch, (), _| reports.push(touch.phase);
+    contact.sample((500.0, 600.0), at(0), || 0, &mut report);
+    contact.idle(at(800), &mut report);
+    contact.sample((600.0, 600.0), at(1010), || 0, &mut report);
+    assert!(contact.sample_pan(at(1010)).is_none());
+    assert!(contact.pan_event(at(1120), PanPhase::Release).is_none());
+    contact.finish(at(1120), &mut report);
+    assert_eq!(
+        reports,
+        [
+            TouchPhase::HoldStart,
+            TouchPhase::HoldPan,
+            TouchPhase::HoldRelease { held_ms: 1120 }
+        ]
+    );
 }

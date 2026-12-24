@@ -26,6 +26,9 @@
 //! - **The system swipe.** A swipe down from the top edge (it starts in the top 160 px, moves more than 150 px down,
 //!   and is mostly vertical) opens the launcher's quick settings. The kit drops it, so the app never gets it in
 //!   `App::input` or `App::swipe`. Other swipes from the top edge (up, or sideways) still reach the app.
+//! - **Foreground portrait turn.** When the supervisor provides `KL_APP_TURN_FILE`, the kit publishes a `v1 U follow`
+//!   or `v1 D fixed` record after the corresponding frame is presented. The scoped record follows successful normal,
+//!   calm and USB draws. When the supervisor has no scoped path, the existing `orientation` file is used.
 //!
 //! The app's library entry declares `# Wake: redraw` in its first ten lines and ignores SIGUSR1 in its own shell
 //! (`[ "${PRIMITIVE_LAUNCHER:-0}" = 1 ] && trap '' USR1`), as the app template's `deploy/Hello.sh` does.
@@ -39,17 +42,26 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{
+    mpsc::{self, RecvTimeoutError},
+    Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kl_core::{Settings, storage_lease::user_storage_is_mounted};
+use kl_core::{storage_lease::user_storage_is_mounted, Settings};
 use kl_kindle::{device, display::Display, profile};
 use primitive_input as input;
-use primitive_ui::{Canvas, Input, full_screen_message};
+use primitive_ui::{full_screen_message, Canvas, Input, MultiTouch};
 
+mod orientation;
 mod storage;
+pub mod viewport;
 
+use orientation::{Publisher as TurnPublisher, Turn};
+use viewport::runtime::Session as ViewportSession;
+
+pub use input::pan::{PanPhase, TouchPan};
 pub use kl_core::Rotation;
 pub use kl_kindle::{
     device as kindle_device, display, eink, input as kindle_input, profile as kindle_profile,
@@ -72,14 +84,68 @@ pub trait App {
     fn draw(&self, canvas: &mut Canvas);
     fn input(&mut self, input: Input) -> Change;
 
+    /// A classified two-finger gesture. The default ignores it.
+    fn multi_touch(&mut self, _gesture: MultiTouch) -> Change {
+        Change::None
+    }
+
     /// A swipe with its horizontal start in screen coordinates.
     fn swipe(&mut self, input: Input, _start_x: f32) -> Change {
         self.input(input)
     }
 
+    /// Opt in to movement samples for an ordinary contact. Selection holds keep their own events.
+    fn live_touch_pan(&self) -> bool {
+        false
+    }
+
+    /// The release is delivered through this channel for a contact that started a pan.
+    /// Forward it here to preserve the app's ordinary swipe behavior.
+    fn touch_pan(&mut self, pan: TouchPan) -> Change {
+        if pan.phase == PanPhase::Release {
+            self.swipe(pan.swipe(), pan.start.0)
+        } else {
+            Change::None
+        }
+    }
+
     /// Temporarily override the native portrait turn. `None` follows Launcher settings.
     fn preferred_rotation(&self) -> Option<Rotation> {
         None
+    }
+
+    /// Opt in to the negotiated viewport lifecycle. `None` at startup uses
+    /// the portrait lifecycle, including when Launcher offers a viewport.
+    /// Once negotiated, `None` follows Launcher without leaving the protocol.
+    fn viewport_request(&self) -> Option<viewport::ViewportRequest> {
+        None
+    }
+
+    /// A policy or document can require a verified frame at the same turn.
+    fn viewport_needs_stage(&self, _accepted: viewport::Viewport) -> bool {
+        false
+    }
+
+    /// Prepare a renderable candidate while retaining the accepted layout.
+    /// The kit calls `finish_viewport` even if staging reports an error.
+    fn stage_viewport(&mut self, _candidate: viewport::Viewport) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Draw the prepared layout into a canvas sized to the candidate.
+    /// An error discards the candidate before the display sees it.
+    fn draw_staged_viewport(&mut self, canvas: &mut Canvas) -> io::Result<()> {
+        self.draw(canvas);
+        Ok(())
+    }
+
+    /// Adopt a verified candidate or discard its staged state. Commit cannot
+    /// fail, because the presented frame already belongs to the candidate.
+    fn finish_viewport(
+        &mut self,
+        _candidate: viewport::Viewport,
+        _decision: viewport::ViewportDecision,
+    ) {
     }
 
     /// Override the inherited interface colors. Pictures retain their original shades. Under Primitive Launcher the
@@ -186,6 +252,22 @@ impl Lifecycle {
         self.dispatch_input(app, input, Some(start_x), on_save_error)
     }
 
+    pub fn pan(
+        &mut self,
+        app: &mut impl App,
+        pan: TouchPan,
+        on_save_error: impl FnOnce(io::Error),
+    ) -> Change {
+        if self.usb_drive || !self.is_awake() {
+            return Change::None;
+        }
+        let change = app.touch_pan(pan);
+        if change == Change::Exit && !self.finish(app, on_save_error) {
+            return Change::None;
+        }
+        change
+    }
+
     fn dispatch_input(
         &mut self,
         app: &mut impl App,
@@ -253,7 +335,11 @@ fn persist(app: &mut impl App, on_save_error: impl FnOnce(io::Error)) {
 pub fn frame(app: &impl App, canvas: &mut Canvas, dark: bool) -> Vec<u8> {
     canvas.begin();
     app.draw(canvas);
-    canvas.finish(effective_dark(app.preferred_dark_mode(), dark, UNDER_LAUNCHER.load(Ordering::Relaxed)))
+    canvas.finish(effective_dark(
+        app.preferred_dark_mode(),
+        dark,
+        UNDER_LAUNCHER.load(Ordering::Relaxed),
+    ))
 }
 
 /// Under Primitive Launcher the theme is the system's (`docs/system-architecture.md` §4.2 in the umbrella repo): an
@@ -359,6 +445,10 @@ fn follow_redraw_signal(events: mpsc::Sender<Event>) {
 
 enum Event {
     Input(Input, Option<f32>),
+    ViewportInput(input::viewport::ViewportEvent, Option<u64>),
+    Pan(TouchPan),
+    LegacyPan(u64, TouchPan),
+    ViewportPan(input::viewport::ViewportPan),
     Turn(Rotation),
     StorageChanged,
     UsbRedraw,
@@ -366,10 +456,52 @@ enum Event {
     Redraw,
 }
 
-fn publish_rotation(run: &Path, rotation: Rotation) {
+fn publish_legacy_rotation(run: &Path, rotation: Rotation) {
     input::TURN.store(rotation.turn(), Ordering::Relaxed);
     // The supervisor's orientation file is in RAM and needs no flash lease.
     let _ = write_atomic(&run.join("orientation"), rotation.letter().as_bytes());
+}
+
+fn publish_presented_turn(publisher: &mut TurnPublisher, turn: Turn, success: bool) {
+    if publisher.scoped() && success {
+        input::TURN.store(turn.rotation.turn(), Ordering::Relaxed);
+    }
+    publisher.presented(turn, success);
+}
+
+fn inherited_turn(settings: &Settings, read_sensor: impl FnOnce() -> Option<Rotation>) -> Rotation {
+    if settings.auto_rotation {
+        read_sensor().unwrap_or(settings.rotation)
+    } else {
+        settings.rotation
+    }
+}
+
+fn watch_turn(events: mpsc::Sender<Event>, initial: Rotation) {
+    thread::spawn(move || {
+        primitive_device::orientation_loop(initial, |turn| events.send(Event::Turn(turn)).is_ok());
+    });
+}
+
+fn negotiated_viewport(
+    app: &impl App,
+    run: &Path,
+    offer: Option<PathBuf>,
+) -> io::Result<Option<ViewportSession>> {
+    if offer.is_none() || app.viewport_request().is_none() {
+        return Ok(None);
+    }
+    viewport::ViewportPublisher::new(run, offer)
+        .map(|publisher| publisher.map(ViewportSession::new))
+}
+
+fn log_viewport(result: io::Result<()>) -> bool {
+    if let Err(error) = result {
+        kl_kindle::log(&format!("Viewport: {error}"));
+        false
+    } else {
+        true
+    }
 }
 
 /// Use the shared launcher settings and device driver while foregrounded by the launcher.
@@ -392,7 +524,19 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
             writeln!(file, "{message}")
         });
     };
-    UNDER_LAUNCHER.store(std::env::var("PRIMITIVE_LAUNCHER").as_deref() == Ok("1"), Ordering::Relaxed);
+    let under_launcher = std::env::var("PRIMITIVE_LAUNCHER").as_deref() == Ok("1");
+    UNDER_LAUNCHER.store(under_launcher, Ordering::Relaxed);
+    let viewport_offer = under_launcher
+        .then(|| std::env::var_os("KL_APP_VIEWPORT_FILE").map(PathBuf::from))
+        .flatten();
+    let mut viewport =
+        negotiated_viewport(&app, &run, viewport_offer).map_err(|error| error.to_string())?;
+    let turn_path = if under_launcher {
+        std::env::var_os("KL_APP_TURN_FILE").map(PathBuf::from)
+    } else {
+        None
+    };
+    let mut turn_publisher = TurnPublisher::new(&run, turn_path);
     let mut settings = display_settings(
         &fs::read_to_string(launcher.join("settings.txt")).unwrap_or_default(),
         &fs::read_to_string(app_dir.join("settings.txt")).unwrap_or_default(),
@@ -404,32 +548,73 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
     } else {
         launcher.join("fonts")
     };
-    let mut canvas = Canvas::new(WIDTH, HEIGHT, &font_paths(&fonts))?;
+    let fonts = font_paths(&fonts);
+    let mut canvas = Canvas::new(WIDTH, HEIGHT, &fonts)?;
     let mut display = Display::open();
 
-    if settings.auto_rotation {
-        settings.rotation = device::accelerometer_turn().unwrap_or(settings.rotation);
-    }
-    let mut inherited_rotation = settings.rotation;
-    settings.rotation = app.preferred_rotation().unwrap_or(inherited_rotation);
+    let mut inherited_rotation = inherited_turn(&settings, device::accelerometer_turn);
+    let mut turn = Turn::resolve(app.preferred_rotation(), inherited_rotation);
+    settings.rotation = turn.rotation;
     let mut dark_override = app.preferred_dark_mode();
-    publish_rotation(&run, settings.rotation);
+    if viewport.is_none() && !turn_publisher.scoped() {
+        publish_legacy_rotation(&run, settings.rotation);
+    }
     let (tx, rx) = mpsc::channel();
+    let live_pan = app.live_touch_pan();
+    let legacy_pan_generation = (live_pan && viewport.is_none())
+        .then(|| Arc::new(input::viewport::ViewportGeneration::default()));
     if let Some(path) = input::find(profile::ACTIVE.touch_name) {
         let events = tx.clone();
+        let generation = viewport.as_ref().map(ViewportSession::input_generation);
+        let legacy_pan_generation = legacy_pan_generation.clone();
         thread::spawn(move || {
-            input::touch_loop_with_origin(path, |input, start_x| {
-                let origin = matches!(input, Input::Swipe { .. }).then_some(start_x);
-                let _ = events.send(Event::Input(input, origin));
-            });
+            if let Some(generation) = generation {
+                if live_pan {
+                    use input::viewport::ViewportContact;
+                    input::viewport::viewport_contact_loop(path, &generation, |event| {
+                        let event = match event {
+                            ViewportContact::Gesture(gesture) => {
+                                Event::ViewportInput(gesture, None)
+                            }
+                            ViewportContact::Pan(pan) => Event::ViewportPan(pan),
+                        };
+                        let _ = events.send(event);
+                    });
+                } else {
+                    input::viewport::viewport_touch_loop(path, &generation, |event| {
+                        let _ = events.send(Event::ViewportInput(event, None));
+                    });
+                }
+            } else if let Some(generation) = legacy_pan_generation {
+                use input::pan::ContactEvent;
+                input::pan::legacy_contact_loop(path, &generation, |generation, event| {
+                    let event = match event {
+                        ContactEvent::Gesture(input, x) => Event::Input(input, Some(x)),
+                        ContactEvent::Pan(pan) => Event::LegacyPan(generation, pan),
+                    };
+                    let _ = events.send(event);
+                });
+            } else {
+                input::touch_loop_with_origin(path, |input, start_x| {
+                    let origin = matches!(input, Input::Swipe { .. }).then_some(start_x);
+                    let _ = events.send(Event::Input(input, origin));
+                });
+            }
         });
     }
     if let Some(path) = input::find("gpio-keys") {
         let events = tx.clone();
+        let generation = viewport.as_ref().map(ViewportSession::input_generation);
         thread::spawn(move || {
-            input::button_loop(path, |input| {
-                let _ = events.send(Event::Input(input, None));
-            });
+            if let Some(generation) = generation {
+                input::viewport::viewport_button_loop_timed(path, &generation, |event, stamp| {
+                    let _ = events.send(Event::ViewportInput(event, stamp));
+                });
+            } else {
+                input::button_loop(path, |input| {
+                    let _ = events.send(Event::Input(input, None));
+                });
+            }
         });
     }
     {
@@ -440,21 +625,31 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
             });
         });
     }
+    let mut dormant_turn_watch = None;
     if settings.auto_rotation {
-        let orientation = inherited_rotation;
-        let events = tx.clone();
-        thread::spawn(move || {
-            primitive_device::orientation_loop(orientation, |turn| {
-                events.send(Event::Turn(turn)).is_ok()
-            });
-        });
+        watch_turn(tx.clone(), inherited_rotation);
+    } else if turn_publisher.scoped() || viewport.is_some() {
+        dormant_turn_watch = Some(tx.clone());
     }
     log("Opened");
-    display.show(
-        frame(&app, &mut canvas, settings.dark_mode),
-        &settings,
-        true,
-    );
+    if let Some(viewport) = &mut viewport {
+        log_viewport(viewport.render_app(
+            &mut app,
+            &mut canvas,
+            &mut display,
+            &fonts,
+            settings.dark_mode,
+            inherited_rotation,
+            Some(true),
+        ));
+    } else {
+        let presented = display.present(
+            frame(&app, &mut canvas, settings.dark_mode),
+            &settings,
+            true,
+        );
+        publish_presented_turn(&mut turn_publisher, turn, presented);
+    }
 
     // A fallback font source may map a file from user storage, so keep the startup pause in that case.
     let managed_storage = fonts_in_ram
@@ -467,7 +662,6 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
         thread::spawn(move || watch_usb(events));
     }
     // Under Primitive Launcher the launcher owns sleep, the lock screen and the theme; it asks for a redraw.
-    let under_launcher = std::env::var("PRIMITIVE_LAUNCHER").as_deref() == Ok("1");
     if under_launcher {
         follow_redraw_signal(tx.clone());
     }
@@ -477,7 +671,12 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
     let mut lifecycle = Lifecycle::default();
     let on_save_error = |error| kl_kindle::log(&format!("Could not save: {error}"));
     loop {
-        let event = match lifecycle.deadline(&app) {
+        let app_deadline = lifecycle.deadline(&app);
+        let viewport_deadline = viewport
+            .as_ref()
+            .filter(|_| lifecycle.is_awake())
+            .and_then(|viewport| viewport.deadline(lifecycle.usb_drive));
+        let event = match app_deadline.into_iter().chain(viewport_deadline).min() {
             Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
@@ -485,14 +684,28 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
         // before handling what woke the loop, and draw the whole screen once.
         let mut redraw_now = false;
         if under_launcher && REDRAW.swap(false, Ordering::Relaxed) {
-            let fresh = display_settings(
-                &fs::read_to_string(launcher.join("settings.txt")).unwrap_or_default(),
-                &fs::read_to_string(app_dir.join("settings.txt")).unwrap_or_default(),
-            );
-            settings.dark_mode = fresh.dark_mode;
-            // A turn in launcher Settings over the app: without auto-rotation the setting is the rotation.
-            if !settings.auto_rotation {
-                inherited_rotation = fresh.rotation;
+            if let Some(viewport) = &mut viewport {
+                viewport.invalidate();
+            }
+            let launcher_settings = fs::read_to_string(launcher.join("settings.txt"));
+            // Retain the last known Launcher settings while drive mode unmounts Documents.
+            if launcher_settings.is_ok() || !(turn_publisher.scoped() || viewport.is_some()) {
+                let fresh = display_settings(
+                    &launcher_settings.unwrap_or_default(),
+                    &fs::read_to_string(app_dir.join("settings.txt")).unwrap_or_default(),
+                );
+                settings.dark_mode = fresh.dark_mode;
+                if turn_publisher.scoped() || viewport.is_some() {
+                    settings.auto_rotation = fresh.auto_rotation;
+                    inherited_rotation = inherited_turn(&fresh, device::accelerometer_turn);
+                    if settings.auto_rotation {
+                        if let Some(events) = dormant_turn_watch.take() {
+                            watch_turn(events, inherited_rotation);
+                        }
+                    }
+                } else if !settings.auto_rotation {
+                    inherited_rotation = fresh.rotation;
+                }
             }
             if lifecycle.is_awake() {
                 redraw_now = true;
@@ -502,23 +715,70 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
         }
         let usb_drive = managed_storage && !user_storage_is_mounted();
         let usb_changed = lifecycle.set_usb_drive(usb_drive);
+        if usb_changed {
+            if let Some(viewport) = &mut viewport {
+                viewport.invalidate();
+            } else if let Some(generation) = &legacy_pan_generation {
+                generation.advance();
+            }
+        }
         let usb_redraw = matches!(event, Ok(Event::UsbRedraw));
+        let event = event.map(|event| match event {
+            Event::ViewportInput(raw, stamp) => viewport
+                .as_mut()
+                .and_then(|viewport| viewport.resolve(raw, stamp, &display))
+                .map_or(Event::Redraw, |resolved| {
+                    Event::Input(resolved.input, resolved.touch_origin.map(|(x, _)| x))
+                }),
+            Event::ViewportPan(raw) => viewport
+                .as_mut()
+                .and_then(|viewport| viewport.resolve_pan(raw, &display))
+                .map_or(Event::Redraw, Event::Pan),
+            Event::LegacyPan(generation, pan) => legacy_pan_generation
+                .as_ref()
+                .filter(|current| current.current() == generation)
+                .map_or(Event::Redraw, |_| Event::Pan(pan)),
+            event => event,
+        });
+        let was_awake = lifecycle.is_awake();
         let mut pressed = false;
         let mut change = match event {
             Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) if !usb_drive => app.tick(Instant::now()),
+            Err(RecvTimeoutError::Timeout)
+                if !usb_drive
+                    && (viewport.is_none()
+                        || app_deadline.is_some_and(|deadline| deadline <= Instant::now())) =>
+            {
+                app.tick(Instant::now())
+            }
             // The swipe down from the top edge is the system's (quick settings) under the launcher, not the app's.
             Ok(Event::Input(input, _)) if under_launcher && is_system_swipe(input) => Change::None,
+            Ok(Event::Pan(mut pan)) => {
+                if under_launcher && is_system_swipe(pan.swipe()) {
+                    pan.phase = PanPhase::Cancel;
+                }
+                lifecycle.pan(&mut app, pan, on_save_error)
+            }
             Ok(Event::Input(input, start_x)) => {
-                if !usb_changed {
+                let mut feedback_ok = true;
+                if !usb_changed && (viewport.is_some() || !turn_publisher.needs_frame(turn)) {
                     if let Some(image) =
                         lifecycle.press_feedback(&app, &mut canvas, input, settings.dark_mode)
                     {
-                        display.show(image, &settings, false);
-                        pressed = true;
+                        if let Some(viewport) = &mut viewport {
+                            feedback_ok =
+                                log_viewport(viewport.present_current(&mut display, image, false));
+                        } else {
+                            display.show(image, &settings, false);
+                        }
+                        pressed = feedback_ok;
                     }
                 }
-                let change = lifecycle.dispatch_input(&mut app, input, start_x, on_save_error);
+                let change = if feedback_ok {
+                    lifecycle.dispatch_input(&mut app, input, start_x, on_save_error)
+                } else {
+                    Change::None
+                };
                 // Under the launcher the screen is put back after the sleep picture: the app redraws on wake only
                 // when a redraw was asked for while it slept.
                 if under_launcher && input == Input::Wake && change == Change::Full {
@@ -529,7 +789,7 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
             }
             // Only a wake-up: the request was taken above.
             Ok(Event::Redraw) => Change::None,
-            Ok(Event::Turn(rotation)) => {
+            Ok(Event::Turn(rotation)) if settings.auto_rotation => {
                 inherited_rotation = rotation;
                 Change::None
             }
@@ -538,6 +798,13 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
         if redraw_now && change != Change::Exit {
             change = Change::Full;
         }
+        if was_awake && !lifecycle.is_awake() {
+            if let Some(viewport) = &mut viewport {
+                viewport.invalidate();
+            } else if let Some(generation) = &legacy_pan_generation {
+                generation.advance();
+            }
+        }
         if usb_changed && !usb_drive {
             match app.storage_returned() {
                 Ok(()) if storage::pending_save() => persist(&mut app, on_save_error),
@@ -545,22 +812,35 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                 Err(error) => kl_kindle::log(&format!("Could not reload Kindle storage: {error}")),
             }
         }
-        if change != Change::Exit {
-            let rotation = app.preferred_rotation().unwrap_or(inherited_rotation);
+        if change != Change::Exit && viewport.is_none() {
+            turn = Turn::resolve(app.preferred_rotation(), inherited_rotation);
             let old_rotation = settings.rotation;
-            if rotation != settings.rotation {
-                settings.rotation = rotation;
-                publish_rotation(&run, rotation);
+            if turn.rotation != old_rotation {
+                if let Some(generation) = &legacy_pan_generation {
+                    generation.advance();
+                }
+                settings.rotation = turn.rotation;
+                if !turn_publisher.scoped() {
+                    publish_legacy_rotation(&run, turn.rotation);
+                }
             }
             let preferred_dark = app.preferred_dark_mode();
-            if lifecycle.is_awake() && (rotation != old_rotation || preferred_dark != dark_override)
-            {
-                change = Change::Full;
+            if lifecycle.is_awake() {
+                if turn.rotation != old_rotation || preferred_dark != dark_override || turn_publisher.needs_frame(turn) {
+                    change = Change::Full;
+                } else {
+                    turn_publisher.update_policy(turn);
+                }
             }
             dark_override = preferred_dark;
         }
         if usb_drive {
-            if lifecycle.is_awake() && (usb_changed || usb_redraw || change == Change::Full) {
+            if lifecycle.is_awake()
+                && (usb_changed
+                    || usb_redraw
+                    || change == Change::Full
+                    || viewport.as_ref().is_some_and(ViewportSession::retry_due))
+            {
                 let image = canvas.usb_drive_frame().unwrap_or_else(|| {
                     canvas.begin();
                     full_screen_message(
@@ -570,7 +850,12 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
                     );
                     canvas.finish(settings.dark_mode)
                 });
-                display.show(image, &settings, true);
+                if let Some(viewport) = &mut viewport {
+                    log_viewport(viewport.present_current(&mut display, image, true));
+                } else {
+                    let presented = display.present(image, &settings, true);
+                    publish_presented_turn(&mut turn_publisher, turn, presented);
+                }
             }
             continue;
         }
@@ -579,18 +864,38 @@ pub fn run(mut app: impl App, app_dir: &Path) -> Result<(), String> {
         } else {
             change
         };
+        if let Some(viewport) = &mut viewport {
+            if change == Change::Exit {
+                break;
+            }
+            if lifecycle.is_awake() {
+                let redraw = (change != Change::None || pressed)
+                    .then_some(change == Change::Full && !redraw_now);
+                log_viewport(viewport.render_app(
+                    &mut app,
+                    &mut canvas,
+                    &mut display,
+                    &fonts,
+                    settings.dark_mode,
+                    inherited_rotation,
+                    redraw,
+                ));
+            }
+            continue;
+        }
         match change {
             Change::None if !pressed => {}
             Change::Exit => break,
             Change::None | Change::Partial | Change::Full => {
                 let image = frame(&app, &mut canvas, settings.dark_mode);
-                if redraw_now && change == Change::Full {
+                let presented = if redraw_now && change == Change::Full {
                     // The launcher flashed the screen when the theme changed; a second flash would show the old
                     // theme for a moment (the inverse of the new one).
-                    display.show_calm(image, &settings);
+                    display.present_calm(image, &settings)
                 } else {
-                    display.show(image, &settings, change == Change::Full);
-                }
+                    display.present(image, &settings, change == Change::Full)
+                };
+                publish_presented_turn(&mut turn_publisher, turn, presented);
             }
         }
     }
@@ -625,6 +930,31 @@ fn watch_usb(events: mpsc::Sender<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_absent_offer_never_queries_or_stages_viewport_support() {
+        struct AppWithViewport;
+        impl App for AppWithViewport {
+            fn draw(&self, _: &mut Canvas) {}
+            fn input(&mut self, _: Input) -> Change {
+                Change::None
+            }
+            fn viewport_request(&self) -> Option<viewport::ViewportRequest> {
+                panic!("an absent offer cannot enable the viewport lifecycle")
+            }
+        }
+        let run = Path::new("/var/tmp/kl");
+        assert!(negotiated_viewport(&AppWithViewport, run, None)
+            .unwrap()
+            .is_none());
+        assert!(negotiated_viewport(
+            &Demo::default(),
+            run,
+            Some(run.join("app-turn.ABC123/viewport"))
+        )
+        .unwrap()
+        .is_none());
+    }
 
     #[test]
     fn the_system_swipe_is_down_from_the_top_edge_only() {
@@ -726,6 +1056,33 @@ mod tests {
         );
         assert!(!lifecycle.is_awake());
         assert_eq!(errors[0].to_string(), "disk full");
+    }
+
+    #[test]
+    fn opt_in_pan_leaves_legacy_app_methods_and_lifecycle_intact() {
+        let mut demo = Demo::default();
+        let mut lifecycle = Lifecycle::default();
+        let on_error = |error| panic!("unexpected save failure: {error}");
+        let pan = TouchPan {
+            start: (800.0, 600.0),
+            end: (800.0, 400.0),
+            elapsed: Duration::ZERO,
+            phase: PanPhase::Move,
+        };
+        let release = TouchPan {
+            phase: PanPhase::Release,
+            ..pan
+        };
+        assert!(!demo.live_touch_pan());
+        assert_eq!(lifecycle.pan(&mut demo, pan, on_error), Change::None);
+        assert_eq!(lifecycle.pan(&mut demo, release, on_error), Change::Partial);
+        assert_eq!(demo.inputs, [release.swipe()]);
+        lifecycle.input(&mut demo, Input::Sleep, on_error);
+        assert_eq!(lifecycle.pan(&mut demo, release, on_error), Change::None);
+        lifecycle.input(&mut demo, Input::Wake, on_error);
+        lifecycle.set_usb_drive(true);
+        assert_eq!(lifecycle.pan(&mut demo, release, on_error), Change::None);
+        assert_eq!(demo.inputs, [release.swipe(), Input::Sleep, Input::Wake]);
     }
 
     #[test]
@@ -860,6 +1217,19 @@ mod tests {
         assert!(effective_dark(Some(false), true, true), "a preference does not override the system theme");
         assert!(!effective_dark(Some(false), true, false));
         assert!(effective_dark(None, true, false));
+    }
+
+    #[test]
+    fn inherited_turn_uses_manual_settings_or_the_current_sensor() {
+        let mut settings = Settings {
+            rotation: Rotation::UpsideDown,
+            auto_rotation: false,
+            ..Settings::default()
+        };
+        assert_eq!(inherited_turn(&settings, || panic!("manual orientation has no sensor read")), Rotation::UpsideDown);
+        settings.auto_rotation = true;
+        assert_eq!(inherited_turn(&settings, || Some(Rotation::Upright)), Rotation::Upright);
+        assert_eq!(inherited_turn(&settings, || None), Rotation::UpsideDown);
     }
 
     #[test]

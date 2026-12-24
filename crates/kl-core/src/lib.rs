@@ -18,6 +18,7 @@ pub mod store;
 pub mod store_open;
 pub mod tz;
 pub mod ui;
+pub mod viewport;
 pub mod wallpaper;
 pub mod wifi;
 pub mod models;
@@ -28,5 +29,5 @@ pub use apps::{discover, App, IconSource, Launch};
 pub use config::Config;
 pub use layout::{Layout, Rect};
 pub use settings::{Rotation, Settings};
-pub use ui::{Action, DeviceCmd, Input, InstalledApp, Screen, Status, Ui, Usb};
+pub use ui::{Action, DeviceCmd, Input, InstalledApp, MultiTouch, Screen, Status, Ui, Usb};
 
